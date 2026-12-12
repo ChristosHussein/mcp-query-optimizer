@@ -27,45 +27,52 @@ from pypdf import PdfReader
 
 REPO = Path(__file__).resolve().parent.parent
 RESULTS = REPO / "results"
+ARCHIVE_RESULTS = REPO / "archive" / "results"
 
 def resolve_run_jsonl(run_id: str) -> Path:
-    for tier in ("baselines", "v1", "v2", "v3"):
-        cand = RESULTS / tier / run_id / "queries.jsonl"
+    for base, tier in (
+        (RESULTS, "baselines"),
+        (RESULTS, "experiments"),
+        (ARCHIVE_RESULTS, "v1"),
+        (ARCHIVE_RESULTS, "v2"),
+        (ARCHIVE_RESULTS, "v3"),
+    ):
+        cand = base / tier / run_id / "queries.jsonl"
         if cand.exists():
             return cand
     raise FileNotFoundError(f"Run not found: {run_id}")
 
 FROZEN_HASHES: dict[str, tuple[str, int | None]] = {
-    "contracts/measurement_contract_v1.yaml": ("D59EE68292BFCE02E7F6C292EFAC8F9A77AEC0B3609EFFDF1A82E697D8615FD7", None),
-    "contracts/measurement_contract_v2.yaml": ("5299C3188553F5231155DD4B76BC83D80FD0E1EA6912B6DA8A32750DAB2C3F75", None),
-    "contracts/measurement_contract_v3.yaml": ("CC4383171C4B05D1746F88B8CEE101E57D17677A802DC1EA35F5418DEC7272F6", None),
+    "archive/contracts/measurement_contract_v1.yaml": ("D59EE68292BFCE02E7F6C292EFAC8F9A77AEC0B3609EFFDF1A82E697D8615FD7", None),
+    "archive/contracts/measurement_contract_v2.yaml": ("5299C3188553F5231155DD4B76BC83D80FD0E1EA6912B6DA8A32750DAB2C3F75", None),
+    "archive/contracts/measurement_contract_v3.yaml": ("CC4383171C4B05D1746F88B8CEE101E57D17677A802DC1EA35F5418DEC7272F6", None),
     "results/baselines/pg_default_job_v1/queries.jsonl": ("E5D43F81C62D4B5038AE4CB50A3A749D8424CE5C466EAC1A79FD79518150EC66", 113),
     "results/baselines/pg_default_tpch_v1/queries.jsonl": ("5D3A7327730BCA49F353FEE1BF7587D39DE8644B1F6C8F625FD50511376A2EB2", 22),
     "results/baselines/bao_oracle_all48_job_v1/queries.jsonl": ("DC32C9E73AA7D3830D0F67C261235B3EEFDA14A7E10A31996B5CB3E8AAEE7AA5", 113),
     "results/baselines/bao_oracle_all48_job_v1/arm_latencies.jsonl": ("49CE004A2E4DC745191ECAF88351F76B77375B55A5211D6858155E57EE4D394B", 5537),
     "results/baselines/llmsteer_job_v1/queries.jsonl": ("F0BE6D451AFEC63C7739D4FCEE75D18DEF520E85A8AF15BC6F1246832FBA0760", 113),
-    "results/v1/mcp_single_shot_tpch_v1/queries.jsonl": ("905FCE852C245A21023474F305510AE4EAB5181805DC9123EFDA771B0FB17D9A", None),
-    "results/v1/mcp_iter_cheap_tpch_v1/queries.jsonl": ("566B6EE3032772AA57D63380B6D4D32A2F2AF870788B95ACD18C944B3DCAB316", None),
-    "results/v1/mcp_iter_hybrid_tpch_v1/queries.jsonl": ("2EF50F45871B308848BA700F732E366C5AE81220902E762865D49D603B1E5F0A", None),
-    "results/v1/mcp_single_shot_job_v1/queries.jsonl": ("9E001B7AFC60E9CB87F7E11DB8B9D8E267A55096D25A02AD1F046204289DEFDF", None),
-    "results/v1/mcp_iter_cheap_job_v1/queries.jsonl": ("FFB53ECCB8D991FA6273A4AB4614F5ABF2A4BE3B1DDD042C5F374086AAE2DE44", None),
-    "results/v1/mcp_iter_hybrid_job_v1/queries.jsonl": ("8874955B5F80AC359E60476F0B8ADB67BC968E907AB056B7B3AEEE6C23E5A37E", None),
-    "results/v2/v2_120b_job_top12/queries.jsonl": ("040DCD3FD152BB082B56103A341AFCF04BDF3D7AD31CE0842BCCDD215B4B07A6", 252),
-    "results/v2/v2_550b_job_top12/queries.jsonl": ("8095431D93C4A3480818F6126200EE1E51BF72F8F0AF7DE3AA145E4679E5AADE", 252),
-    "results/v2/v2_hybrid_job_top12/queries.jsonl": ("D4202D3F2DC97F39453CD9A236BB8DD20511276D64471B2E63843EB80BD4CAC1", 252),
+    "archive/results/v1/mcp_single_shot_tpch_v1/queries.jsonl": ("905FCE852C245A21023474F305510AE4EAB5181805DC9123EFDA771B0FB17D9A", None),
+    "archive/results/v1/mcp_iter_cheap_tpch_v1/queries.jsonl": ("566B6EE3032772AA57D63380B6D4D32A2F2AF870788B95ACD18C944B3DCAB316", None),
+    "archive/results/v1/mcp_iter_hybrid_tpch_v1/queries.jsonl": ("2EF50F45871B308848BA700F732E366C5AE81220902E762865D49D603B1E5F0A", None),
+    "archive/results/v1/mcp_single_shot_job_v1/queries.jsonl": ("9E001B7AFC60E9CB87F7E11DB8B9D8E267A55096D25A02AD1F046204289DEFDF", None),
+    "archive/results/v1/mcp_iter_cheap_job_v1/queries.jsonl": ("FFB53ECCB8D991FA6273A4AB4614F5ABF2A4BE3B1DDD042C5F374086AAE2DE44", None),
+    "archive/results/v1/mcp_iter_hybrid_job_v1/queries.jsonl": ("8874955B5F80AC359E60476F0B8ADB67BC968E907AB056B7B3AEEE6C23E5A37E", None),
+    "archive/results/v2/v2_120b_job_top12/queries.jsonl": ("040DCD3FD152BB082B56103A341AFCF04BDF3D7AD31CE0842BCCDD215B4B07A6", 252),
+    "archive/results/v2/v2_550b_job_top12/queries.jsonl": ("8095431D93C4A3480818F6126200EE1E51BF72F8F0AF7DE3AA145E4679E5AADE", 252),
+    "archive/results/v2/v2_hybrid_job_top12/queries.jsonl": ("D4202D3F2DC97F39453CD9A236BB8DD20511276D64471B2E63843EB80BD4CAC1", 252),
     "results/baselines/dta_tpch_top8_v2/queries.jsonl": ("1476A4550933DC834AA2B86CB13F1A842BB112785ABA1E216BA626A1AC3EBDAD", 16),
-    "results/v2/v2_120b_tpch_top8_k6/queries.jsonl": ("956081D0E83C88F0D6D6811353C70A79A793264A0156B84AEF8570C57AD31F67", 56),
-    "results/v2/v2_550b_tpch_top8_k6/queries.jsonl": ("A7BC837E3C40DCFF0C6C84625662FB89D62B5C2B9146A6808D14AB32D10CDBDB", 56),
-    "results/v2/v2_hybrid_tpch_top8_k6/queries.jsonl": ("EB94D812265BE8FAA02BD6C093849DE43EC9F9315A2772D93FAEBE4642922DEF", 56),
-    "results/v2/v2_120b_imdb_anon_k6/queries.jsonl": ("FBBFF028DC236403DC98966FE731577E415640F58E2AF80ED320CACBD9760A28", 84),
-    "results/v2/v2_550b_imdb_anon_k6/queries.jsonl": ("4CB04970F76A50052E8F162C94ECAC679703E1699607C7A065E7E280A121C519", 84),
-    "results/v2/v2_hybrid_imdb_anon_k6/queries.jsonl": ("277DF698DD4BF8A694B9E33BAFDD8B60AC8B11270B3AE858AE3808CF09396E63", 84),
-    "results/v2/v2_120b_stats_ceb_k6/queries.jsonl": ("938AB3D55D029573EB87507450456F59F946AF31B7BADF097B84388DB36596E0", 84),
-    "results/v2/v2_550b_stats_ceb_k6/queries.jsonl": ("1076239E33F2DCC29DA242AC046CAF6979E7640B83CEAB03E2B33FB3EDE72499", 84),
-    "results/v2/v2_hybrid_stats_ceb_k6/queries.jsonl": ("818D6F96EFCCEF3AEEF5774BE96E6E41B7C8A177B7D689AC1DE8DF7C5EB1BFED", 84),
-    "results/v3/v3_lightning_tpch_full_k6/queries.jsonl": ("6361528C0231BD63BC336B9827625AA3F9B73D774B78B59F2D85432345BC07B8", 154),
-    "results/v3/v3_lightning_job_full_k6/queries.jsonl": ("68E292039480152FF8465C863CFF29632DB4224FF1A54AF3D9CFF5EB99912C6A", 791),
-    "results/v3/v3_lightning_stats_ceb_top12_k6/queries.jsonl": ("4504B16BEB01B80F9145D96FF900D200855887141D0885FDC0457FBE0E1721F0", 84),
+    "archive/results/v2/v2_120b_tpch_top8_k6/queries.jsonl": ("956081D0E83C88F0D6D6811353C70A79A793264A0156B84AEF8570C57AD31F67", 56),
+    "archive/results/v2/v2_550b_tpch_top8_k6/queries.jsonl": ("A7BC837E3C40DCFF0C6C84625662FB89D62B5C2B9146A6808D14AB32D10CDBDB", 56),
+    "archive/results/v2/v2_hybrid_tpch_top8_k6/queries.jsonl": ("EB94D812265BE8FAA02BD6C093849DE43EC9F9315A2772D93FAEBE4642922DEF", 56),
+    "archive/results/v2/v2_120b_imdb_anon_k6/queries.jsonl": ("FBBFF028DC236403DC98966FE731577E415640F58E2AF80ED320CACBD9760A28", 84),
+    "archive/results/v2/v2_550b_imdb_anon_k6/queries.jsonl": ("4CB04970F76A50052E8F162C94ECAC679703E1699607C7A065E7E280A121C519", 84),
+    "archive/results/v2/v2_hybrid_imdb_anon_k6/queries.jsonl": ("277DF698DD4BF8A694B9E33BAFDD8B60AC8B11270B3AE858AE3808CF09396E63", 84),
+    "archive/results/v2/v2_120b_stats_ceb_k6/queries.jsonl": ("938AB3D55D029573EB87507450456F59F946AF31B7BADF097B84388DB36596E0", 84),
+    "archive/results/v2/v2_550b_stats_ceb_k6/queries.jsonl": ("1076239E33F2DCC29DA242AC046CAF6979E7640B83CEAB03E2B33FB3EDE72499", 84),
+    "archive/results/v2/v2_hybrid_stats_ceb_k6/queries.jsonl": ("818D6F96EFCCEF3AEEF5774BE96E6E41B7C8A177B7D689AC1DE8DF7C5EB1BFED", 84),
+    "archive/results/v3/v3_lightning_tpch_full_k6/queries.jsonl": ("6361528C0231BD63BC336B9827625AA3F9B73D774B78B59F2D85432345BC07B8", 154),
+    "archive/results/v3/v3_lightning_job_full_k6/queries.jsonl": ("68E292039480152FF8465C863CFF29632DB4224FF1A54AF3D9CFF5EB99912C6A", 791),
+    "archive/results/v3/v3_lightning_stats_ceb_top12_k6/queries.jsonl": ("4504B16BEB01B80F9145D96FF900D200855887141D0885FDC0457FBE0E1721F0", 84),
 }
 
 REGISTERED_THESIS_MDS = {
@@ -109,8 +116,13 @@ def verify_frozen_hashes() -> list[str]:
             if n != exp_cnt:
                 errors.append(f"RECORD COUNT MISMATCH [{rel}]: expected={exp_cnt} got={n}")
     # Also ensure no unregistered run directories exist outside FROZEN_HASHES
-    for tier in ("baselines", "v1", "v2", "v3"):
-      for run_jsonl in sorted((RESULTS / tier).glob("*/queries.jsonl")):
+    for base, tier in (
+        (RESULTS, "baselines"),
+        (ARCHIVE_RESULTS, "v1"),
+        (ARCHIVE_RESULTS, "v2"),
+        (ARCHIVE_RESULTS, "v3"),
+    ):
+      for run_jsonl in sorted((base / tier).glob("*/queries.jsonl")):
         rel = run_jsonl.relative_to(REPO).as_posix()
         if rel not in FROZEN_HASHES:
             errors.append(f"UNREGISTERED RUN ARTIFACT: {rel}")
@@ -485,9 +497,9 @@ def git_head() -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--v2-report", type=Path, default=REPO / "thesis" / "v2_experiment_report.md")
-    ap.add_argument("--progress-report", type=Path, default=REPO / "thesis" / "thesis_progress_and_retrospective_report.md")
-    ap.add_argument("--thesis-dir", type=Path, default=REPO / "thesis")
+    ap.add_argument("--v2-report", type=Path, default=REPO / "thesis" / "archive" / "v2_experiment_report.md")
+    ap.add_argument("--progress-report", type=Path, default=REPO / "thesis" / "archive" / "thesis_progress_and_retrospective_report.md")
+    ap.add_argument("--thesis-dir", type=Path, default=REPO / "thesis" / "archive")
     ap.add_argument("--skip-sha", action="store_true")
     ap.add_argument("--record", type=Path, default=None, help="Optional JSON provenance record output path")
     args = ap.parse_args()
@@ -504,7 +516,7 @@ def main() -> None:
         errors.extend(verify_progress_report(args.progress_report))
     else:
         print(f"[thesis] Local-only directory '{args.thesis_dir.name}/' not present in CI checkout — verified frozen hashes + THESIS_LOG.md.")
-    adv_pdf = REPO / "for advisor" / "v2" / "v2_results_tables.pdf"
+    adv_pdf = REPO / "for advisor" / "archive" / "v2" / "v2_results_tables.pdf"
     if adv_pdf.exists():
         errors.extend(verify_pdf(adv_pdf))
     else:

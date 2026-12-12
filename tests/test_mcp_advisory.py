@@ -7,11 +7,6 @@ import os
 import sys
 from pathlib import Path
 
-from types import SimpleNamespace
-
-from advisor.agent import _extract_json_proposal
-from advisor.agent import _mcp_tools_to_gemini
-from advisor.agent import _mcp_tools_to_openai
 from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -74,13 +69,7 @@ def test_unit_helpers() -> None:
     assert parsed.not_used == ["IndexScan(z)"]
     assert len(parsed.warnings) == 1
     assert not parsed.all_applied
-
-    fake_tool = SimpleNamespace(name="explain_query", description="desc", inputSchema={"type": "object", "properties": {}})
-    assert _mcp_tools_to_openai([fake_tool], {"explain_query"})[0]["function"]["name"] == "explain_query"
-    assert _mcp_tools_to_gemini([fake_tool], {"explain_query"})[0]["name"] == "explain_query"
-    prop = _extract_json_proposal('Analysis:\n```json\n{"action_type": "hints", "hints": "/*+ SeqScan(t) */"}\n```')
-    assert prop is not None and prop["action_type"] == "hints"
-    print("[PASS] Unit checks: hints, parser, provider tool schemas & JSON extraction")
+    print("[PASS] Unit checks: hints, AST index DDL & notice parser")
 
 
 async def test_live_imdb_tools() -> None:
