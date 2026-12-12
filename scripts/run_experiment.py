@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -113,6 +114,21 @@ def parse_execution_time_ms(text: str) -> float | None:
 def parse_root_cost(text: str) -> float | None:
     m = re.search(r"\(Cost:\s*[0-9.]+\.\.([0-9.]+)\)", text)
     return float(m.group(1)) if m else None
+
+
+def structural_plan_hash(plan_text: str | None) -> str | None:
+    """12-char MD5 of physical plan structure (operators, relations, aliases, indexes, filters), stripping costs/timings."""
+    if not plan_text:
+        return None
+    lines: list[str] = []
+    for line in plan_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith(("Planning Time:", "Execution Time:", "Buffers - ")):
+            continue
+        cleaned = re.sub(r"\s*\(Cost:[^)]*\)", "", line)
+        cleaned = re.sub(r"\s*\[(?:EstRows|Actual|EST_ERR):[^\]]*\]", "", cleaned)
+        lines.append(cleaned.rstrip())
+    return hashlib.md5("\n".join(lines).encode("utf-8")).hexdigest()[:12] if lines else None
 
 
 def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
@@ -246,18 +262,21 @@ async def evaluate_proposal(
     db_lock: asyncio.Lock,
     phase: str,
     sql: str,
+    base_ms: float,
     base_cost: float | None,
+    base_plan_hash: str | None,
     proposal: dict[str, Any] | None,
     eval_timeout_s: int,
     action_cache: dict[str, dict[str, Any]],
+    plan_hash_cache: dict[str, float],
     gt_entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not proposal:
-        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "Failed to parse JSON proposal."}
+        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": "Failed to parse JSON proposal."}
 
     key = canonical_action_key(phase, proposal)
     if not key:
-        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "Empty proposal."}
+        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": "Empty proposal."}
 
     if key in action_cache:
         cached = dict(action_cache[key])
@@ -267,31 +286,62 @@ async def evaluate_proposal(
     # -------- PHASE A: Hints --------
     if phase == "A":
         hints = str(proposal["hints"]).strip()
+        # Fast ~1ms dry-run EXPLAIN to deduplicate identical physical plans (eliminates no-op jitter wins)
+        raw_dry = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": False, "timeout_seconds": eval_timeout_s}, serialize=False)
+        try:
+            dry = json.loads(raw_dry)
+        except Exception:
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": raw_dry[:300]}
+            action_cache[key] = res
+            return res
+        dry_hr = dry.get("hint_report", {})
+        dry_ph = structural_plan_hash(dry.get("plan_text"))
+        if dry_ph and dry_ph in plan_hash_cache:
+            cached_lat = plan_hash_cache[dry_ph]
+            tag = "[IDENTICAL_PLAN_TO_BASELINE]" if dry_ph == base_plan_hash else f"[PLAN_HASH_CACHED:{dry_ph}]"
+            res = {
+                "proposed_action": dry.get("hints", hints),
+                "action_valid": bool(dry_hr.get("used")) and not dry_hr.get("errors"),
+                "estimated_cost": dry.get("total_cost"),
+                "execution_latency_ms": cached_lat,
+                "timed_out": False,
+                "plan_hash": dry_ph,
+                "feedback": f"{tag} Same physical plan (reused {cached_lat:.1f}ms); propose a structurally different join order/method. used={dry_hr.get('used')} not_used={dry_hr.get('not_used')}",
+                "plan_text": dry.get("plan_text"),
+            }
+            action_cache[key] = res
+            return res
+
         # 1 warm-up + 1 timed EXPLAIN ANALYZE
         raw_w = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": True, "timeout_seconds": eval_timeout_s}, serialize=True)
         if "statement timeout" in raw_w.lower():
-            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": dry.get("total_cost"), "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "plan_hash": dry_ph, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
             action_cache[key] = res
             return res
         raw = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": True, "timeout_seconds": eval_timeout_s}, serialize=True)
         if "statement timeout" in raw.lower():
-            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": dry.get("total_cost"), "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "plan_hash": dry_ph, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
             action_cache[key] = res
             return res
         try:
             data = json.loads(raw)
         except Exception:
-            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": raw[:300]}
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": dry_ph, "feedback": raw[:300]}
             action_cache[key] = res
             return res
         hr = data.get("hint_report", {})
         valid = bool(hr.get("used")) and not hr.get("errors")
+        ph = structural_plan_hash(data.get("plan_text")) or dry_ph
+        exec_lat = data.get("execution_time_ms")
+        if ph and exec_lat is not None:
+            plan_hash_cache.setdefault(ph, float(exec_lat))
         res = {
             "proposed_action": data.get("hints", hints),
             "action_valid": valid,
             "estimated_cost": data.get("total_cost"),
-            "execution_latency_ms": data.get("execution_time_ms"),
+            "execution_latency_ms": exec_lat,
             "timed_out": False,
+            "plan_hash": ph,
             "feedback": f"used={hr.get('used')} not_used={hr.get('not_used')} warnings={hr.get('warnings')}",
             "plan_text": data.get("plan_text"),
         }
@@ -319,17 +369,24 @@ async def evaluate_proposal(
             return res
         try:
             data = json.loads(raw_p2)
+            ph = structural_plan_hash(data.get("plan_text"))
+            exec_lat = data.get("median_execution_ms")
+            fb = f"Phase 2 real index verified (build_ms={data.get('index_build_times_ms')}, HypoPG drop={cost_drop*100:.1f}%)."
+            if ph and ph == base_plan_hash:
+                exec_lat = base_ms
+                fb = f"[IDENTICAL_PLAN_TO_BASELINE] Index unused in real plan; reused baseline {base_ms:.1f}ms. " + fb
             res = {
                 "proposed_action": indexes,
                 "action_valid": True,
                 "estimated_cost": data.get("total_cost", p1_cost),
-                "execution_latency_ms": data.get("median_execution_ms"),
+                "execution_latency_ms": exec_lat,
                 "timed_out": False,
-                "feedback": f"Phase 2 real index verified (build_ms={data.get('index_build_times_ms')}, HypoPG drop={cost_drop*100:.1f}%).",
+                "plan_hash": ph,
+                "feedback": fb,
                 "plan_text": data.get("plan_text"),
             }
         except Exception:
-            res = {"proposed_action": indexes, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase 2 error: {raw_p2[:250]}"}
+            res = {"proposed_action": indexes, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": f"Phase 2 error: {raw_p2[:250]}"}
         action_cache[key] = res
         return res
 
@@ -340,13 +397,13 @@ async def evaluate_proposal(
         action_obj = {"indexes": indexes, "hints": hints}
         if not indexes:
             # Hints-only round inside Phase C -> evaluate directly via Phase A path
-            sub = await evaluate_proposal(session, db_lock, "A", sql, base_cost, {"hints": hints}, eval_timeout_s, {})
+            sub = await evaluate_proposal(session, db_lock, "A", sql, base_ms, base_cost, base_plan_hash, {"hints": hints}, eval_timeout_s, {}, plan_hash_cache)
             sub["proposed_action"] = action_obj
             action_cache[key] = sub
             return sub
         if not hints:
             # Indexes-only round inside Phase C -> evaluate directly via Phase B path
-            sub = await evaluate_proposal(session, db_lock, "B", sql, base_cost, {"indexes": indexes}, eval_timeout_s, {})
+            sub = await evaluate_proposal(session, db_lock, "B", sql, base_ms, base_cost, base_plan_hash, {"indexes": indexes}, eval_timeout_s, {}, plan_hash_cache)
             sub["proposed_action"] = action_obj
             action_cache[key] = sub
             return sub
@@ -376,24 +433,31 @@ async def evaluate_proposal(
             data = json.loads(raw_p2)
             hr = data.get("hint_report", {})
             valid = not hr.get("errors")
+            ph = structural_plan_hash(data.get("plan_text"))
+            exec_lat = data.get("median_execution_ms")
+            fb = f"Phase-2 Hints+Indexes verified (build_ms={data.get('index_build_times_ms')}, hints_used={hr.get('used')}, warnings={hr.get('warnings')})."
+            if ph and ph == base_plan_hash:
+                exec_lat = base_ms
+                fb = f"[IDENTICAL_PLAN_TO_BASELINE] Same physical plan as baseline; reused {base_ms:.1f}ms. " + fb
             res = {
                 "proposed_action": action_obj,
                 "action_valid": valid,
                 "estimated_cost": data.get("total_cost", p1_cost),
-                "execution_latency_ms": data.get("median_execution_ms"),
+                "execution_latency_ms": exec_lat,
                 "timed_out": False,
-                "feedback": f"Phase-2 Hints+Indexes verified (build_ms={data.get('index_build_times_ms')}, hints_used={hr.get('used')}, warnings={hr.get('warnings')}).",
+                "plan_hash": ph,
+                "feedback": fb,
                 "plan_text": data.get("plan_text"),
             }
         except Exception:
-            res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase-2 error: {raw_p2[:250]}"}
+            res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": f"Phase-2 error: {raw_p2[:250]}"}
         action_cache[key] = res
         return res
 
     # -------- PHASE D: Equivalence-Verified SQL Rewrites --------
     rewritten_sql = str(proposal["sql"]).strip()
     if gt_entry is None or gt_entry.get("rows") is None:
-        return {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "No ground-truth result set cached for this query; cannot verify equivalence."}
+        return {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": "No ground-truth result set cached for this query; cannot verify equivalence."}
 
     args_mcp = {
         "rewritten_sql": rewritten_sql,
@@ -405,23 +469,33 @@ async def evaluate_proposal(
     }
     raw = await call_mcp(session, db_lock, "evaluate_sql_rewrite", args_mcp, serialize=True)
     if "statement timeout" in raw.lower():
-        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Rewritten query timed out ({eval_timeout_s}s cap)."}
+        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "plan_hash": None, "feedback": f"Rewritten query timed out ({eval_timeout_s}s cap)."}
         action_cache[key] = res
         return res
     try:
         data = json.loads(raw)
     except Exception:
-        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": f"Rewrite error: {raw[:300]}"}
+        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": f"Rewrite error: {raw[:300]}"}
         action_cache[key] = res
         return res
     eq_ok = bool(data.get("equivalent"))
+    ph = structural_plan_hash(data.get("plan_text")) if eq_ok else None
+    exec_lat = data.get("median_execution_ms") if eq_ok else None
+    fb = f"equiv={eq_ok}: {data.get('equivalence_detail')}"
+    if eq_ok and ph and ph in plan_hash_cache:
+        exec_lat = plan_hash_cache[ph]
+        tag = "[IDENTICAL_PLAN_TO_BASELINE]" if ph == base_plan_hash else f"[PLAN_HASH_CACHED:{ph}]"
+        fb = f"{tag} {fb} (reused {exec_lat:.1f}ms; propose a rewrite that changes the physical plan)"
+    elif eq_ok and ph and exec_lat is not None:
+        plan_hash_cache[ph] = float(exec_lat)
     res = {
         "proposed_action": rewritten_sql,
         "action_valid": eq_ok,
         "estimated_cost": data.get("total_cost"),
-        "execution_latency_ms": data.get("median_execution_ms") if eq_ok else None,
+        "execution_latency_ms": exec_lat,
         "timed_out": False,
-        "feedback": f"equiv={eq_ok}: {data.get('equivalence_detail')}",
+        "plan_hash": ph,
+        "feedback": fb,
         "plan_text": data.get("plan_text"),
     }
     action_cache[key] = res
@@ -464,6 +538,7 @@ async def run_query(
         base_timed_out = bool(r0.get("timed_out"))
         # Re-fetch estimated plan text cleanly (cheap ~1ms EXPLAIN without ANALYZE) for LLM context on mid-query resume
         base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
+        base_plan_hash = r0.get("plan_hash") or structural_plan_hash(base_plan)
     else:
         raw_w = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
         if "statement timeout" in raw_w.lower() or "canceling statement" in raw_w.lower():
@@ -481,6 +556,7 @@ async def run_query(
                 base_timed_out = False
                 base_ms = parsed
         base_cost = parse_root_cost(base_plan)
+        base_plan_hash = structural_plan_hash(base_plan)
         r0 = {
             "run_id": run_id,
             "git_commit": commit,
@@ -490,12 +566,14 @@ async def run_query(
             "phase_name": PHASE_NAMES[phase],
             "query_id": qid,
             "model": args.model,
+            "seed": args.seed,
             "round_index": 0,
             "proposed_action": None,
             "action_valid": True,
             "estimated_cost": base_cost,
             "execution_latency_ms": base_ms,
             "timed_out": base_timed_out,
+            "plan_hash": base_plan_hash,
             "feedback": "baseline",
             "rationale": None,
             "tools_called": [],
@@ -518,6 +596,7 @@ async def run_query(
     best_action: Any = None
     history: list[str] = []
     action_cache: dict[str, dict[str, Any]] = {}
+    plan_hash_cache: dict[str, float] = {base_plan_hash: base_ms} if base_plan_hash else {}
     stats_cache: dict[str, str] = {}
     sql_idents = {m.lower() for m in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", sql)}
     cum_calls = cum_in = cum_out = cum_th = 0
@@ -529,6 +608,9 @@ async def run_query(
         if ri == 0:
             continue
         p_lat = prev.get("execution_latency_ms")
+        p_ph = prev.get("plan_hash")
+        if p_ph and p_lat is not None and not prev.get("timed_out"):
+            plan_hash_cache.setdefault(str(p_ph), float(p_lat))
         if prev.get("action_valid") and not prev.get("timed_out") and p_lat is not None and float(p_lat) < best_ms * 0.98:
             best_ms = float(p_lat)
             best_action = prev.get("proposed_action")
@@ -577,6 +659,7 @@ async def run_query(
                     "temperature": args.temperature,
                     "max_tokens": args.max_tokens,
                     "presence_penalty": 0.3,
+                    "seed": args.seed,
                 }
                 if tools_allowed and openai_tools:
                     req["tools"] = openai_tools
@@ -609,6 +692,7 @@ async def run_query(
                             "temperature": args.temperature,
                             "max_tokens": 2048,
                             "presence_penalty": 0.3,
+                            "seed": args.seed,
                         }
                         t1 = time.perf_counter()
                         resp2 = await call_llm_with_retry(client, req2)
@@ -664,11 +748,14 @@ async def run_query(
             eval_to = min(args.timeout_s, max(15, math.ceil(2.5 * best_ms / 1000.0)))
 
         if api_err:
-            eval_out = {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": api_err}
+            eval_out = {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": api_err}
             proposal = None
         else:
             proposal = extract_json_proposal(final_text, phase)
-            eval_out = await evaluate_proposal(session, db_lock, phase, sql, base_cost, proposal, eval_to, action_cache, gt_entry)
+            eval_out = await evaluate_proposal(
+                session, db_lock, phase, sql, base_ms, base_cost, base_plan_hash,
+                proposal, eval_to, action_cache, plan_hash_cache, gt_entry,
+            )
 
         if eval_out.get("plan_text"):
             last_plan = eval_out["plan_text"]
@@ -687,12 +774,14 @@ async def run_query(
             "phase_name": PHASE_NAMES[phase],
             "query_id": qid,
             "model": args.model,
+            "seed": args.seed,
             "round_index": r,
             "proposed_action": eval_out["proposed_action"],
             "action_valid": eval_out["action_valid"],
             "estimated_cost": eval_out["estimated_cost"],
             "execution_latency_ms": exec_ms,
             "timed_out": eval_out["timed_out"],
+            "plan_hash": eval_out.get("plan_hash"),
             "feedback": eval_out["feedback"],
             "rationale": (proposal or {}).get("rationale"),
             "tools_called": tools_called,
@@ -809,6 +898,7 @@ def main() -> None:
     ap.add_argument("--timeout-s", type=int, default=180)
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     ap.add_argument("--api-key-env", default="OLLAMA_API_KEY")

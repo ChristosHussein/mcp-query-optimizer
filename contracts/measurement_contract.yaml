@@ -2,7 +2,7 @@
 # Clean Fresh Start: 100% On-Premise Gemma 4 12B (RTX 5080) across JOB (113q), TPC-H SF=10 (22q), and STATS-CEB (146q)
 # Four Systematic Optimization Phases: A (Hints), B (Indexes), C (Hints + Indexes), D (Equivalence-Verified SQL Rewrites)
 
-contract_version: "4.0.0"
+contract_version: "4.0.1"
 declared_date: "2026-12-12"
 status: "FROZEN_PRE_RUN"
 thesis_title: "MCP-Driven Query Optimization Advisory for Relational Databases"
@@ -28,6 +28,7 @@ local_llm_configuration:
   flash_attention: true
   kv_cache_type: "q8_0"
   temperature: 0.2
+  seed: 42
   concurrency: 1
   rationale_for_model: "Selected via empirical bake-off on RTX 5080: gemma4:12b runs 100% GPU at 24576 context (~189 tok/s) with verified native tool calling and exact SQL rewrite reasoning, whereas gemma4:26b exceeded 16 GB VRAM at 24576 context."
 
@@ -84,6 +85,19 @@ protocol:
   improved_threshold_pct: 5.0
   regressed_threshold_pct: 5.0
   resumability: "Round-level atomic flush to queries.jsonl + automatic tmp_adv_idx_* orphan cleanup on startup."
+
+noise_and_variance_control:
+  in_loop_plan_hash_dedup: "Structural MD5 hash of EXPLAIN plan tree (operators, relations, aliases, indexes, join/filter conditions; costs/timings stripped). Identical physical plans to baseline reuse exact baseline latency (1.00x) and cannot trigger false jitter wins."
+  llm_seed_pinning: "Default seed=42 for main full-benchmark runs; targeted 3-seed LLM stability slice (seeds 42, 137, 2026) on TPC-H (22q) across Phases A-D to quantify LLM stochasticity (mean +/- std and Kneedle K* stability)."
+  post_hoc_paired_ab_verifier: "scripts/verify_noise.py runs 1 warm-up + 5 interleaved A/B pairs (Base_k, Best_k) on every winning candidate (plus baseline noise sample) to eliminate single-shot winner's curse and measure per-query PostgreSQL noise floor (median, trimmed mean dropping min/max, IQR, MAD, CV%, 95% paired bootstrap CI, and workload-level paired Wilcoxon signed-rank p-value)."
+  noise_verified_win_criterion: "median(Best) < median(Base) * 0.95 AND (median(Base) - median(Best)) > 2 * max(MAD(Base), 0.5ms) AND 95% paired bootstrap CI of speedup ratio strictly > 1.0."
+  literature_basis:
+    - "Raasveldt et al., DBTest @ SIGMOD 2018 (DOI: 10.1145/3209950.3209955)"
+    - "Hoefler & Belli, SC 2015 (DOI: 10.1145/2807591.2807644)"
+    - "Maricq et al., OSDI 2018 (CONFIRM, pp. 409-425)"
+    - "Lehmann, Sulimov & Stockinger, PVLDB 2024 (DOI: 10.14778/3654621.3654625)"
+    - "Li et al. (LLM-R2), PVLDB 2024 (DOI: 10.14778/3696435.3696440)"
+    - "Sun et al. (R-Bot), PVLDB 2025 (DOI: 10.14778/3750601.3750625)"
 
 non_llm_baselines:
   pre_existing_frozen:
