@@ -161,10 +161,14 @@ def normalize_hint_block(hints: str) -> str:
             low = name.lower()
             if low == "leading":
                 body = _binarize_leading_body(body)
+            elif low in _POS_JOIN_HINTS:
+                body = re.sub(r"\s+", " ", re.sub(r"[()]", " ", body)).strip()
             elif low in _NEG_SCAN_HINTS and len(body.split()) == 1 and body.split()[0].lower() in pos_scans:
                 continue
-            elif low in _NEG_JOIN_HINTS and "(" not in body and frozenset(t.lower() for t in body.split()) in pos_joins:
-                continue
+            elif low in _NEG_JOIN_HINTS:
+                body = re.sub(r"\s+", " ", re.sub(r"[()]", " ", body)).strip()
+                if frozenset(t.lower() for t in body.split()) in pos_joins:
+                    continue
             cleaned.append(f"{name}({body})")
         if cleaned:
             inner = " ".join(cleaned)
@@ -435,7 +439,7 @@ def format_and_validate_index_ddl(
     where: str | None = None,
 ) -> str:
     """Build and AST-validate a CREATE INDEX statement (supports plain columns, immutable expressions, and partial WHERE)."""
-    tbl = table.strip()
+    tbl = table.strip().lower()
     method = using.strip().lower()
     if not _IDENT_RE.match(tbl):
         raise ValueError(f"Invalid table identifier: {table}")

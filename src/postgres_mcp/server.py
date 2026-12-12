@@ -556,7 +556,7 @@ async def evaluate_real_indexes(
 async def evaluate_sql_rewrite(
     rewritten_sql: str = Field(description="Candidate rewritten SELECT / WITH SQL query"),
     original_sql: str | None = Field(description="Original SQL query (used if expected_rows is not provided)", default=None),
-    expected_rows_json: str | None = Field(description="Optional JSON-encoded cached expected result rows", default=None),
+    expected_rows_json: str | list[Any] | None = Field(description="Optional JSON-encoded or list cached expected result rows", default=None),
     check_order: bool = Field(description="Whether row order must match exactly (e.g. top-level ORDER BY + LIMIT)", default=False),
     warmup_runs: int = Field(description="Warm-up EXPLAIN ANALYZE runs before timing", default=1),
     timed_runs: int = Field(description="Timed EXPLAIN ANALYZE runs (median reported)", default=1),
@@ -564,7 +564,7 @@ async def evaluate_sql_rewrite(
 ) -> ResponseType:
     """Verify read-only SQL rewrite equivalence and measure execution latency."""
     try:
-        expected_rows = json.loads(expected_rows_json) if expected_rows_json else None
+        expected_rows = json.loads(expected_rows_json) if isinstance(expected_rows_json, str) else expected_rows_json
         result = await _evaluate_sql_rewrite(
             pool=db_connection,
             rewritten_sql=rewritten_sql,

@@ -220,12 +220,12 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
 
 async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int, timeout_s: int, skip_fast_ms: float, out_path: Path, subset: list[str] | None, resume: bool, seed: int = 42) -> None:
     rng = random.Random(seed)
-    done_by_q: dict[str, set[int]] = {}
+    done_by_q: dict[str, dict[int, dict[str, Any]]] = {}
     if resume and out_path.exists():
         for l in out_path.read_text(encoding="utf-8").splitlines():
             if l.strip():
                 r = json.loads(l)
-                done_by_q.setdefault(r["query_id"], set()).add(r["round_index"])
+                done_by_q.setdefault(r["query_id"], {})[r["round_index"]] = r
     pool = DbConnPool(pg_url(db, password))
     await pool.pool_connect()
     commit = git_commit()
@@ -235,15 +235,20 @@ async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int,
     try:
         with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
             for qid, sql in queries:
-                if fixed_k in done_by_q.get(qid, set()):
+                prev = done_by_q.get(qid, {})
+                if fixed_k in prev:
                     continue
-                aliases = extract_aliases(sql)
-                # Baseline R0
-                with psycopg.connect(pg_url(db, password)) as c0:
-                    with c0.cursor() as cur0:
-                        base_ms, base_cost, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
-                base_ms = base_ms or float(timeout_s * 1000)
-                if 0 not in done_by_q.get(qid, set()):
+                if 0 in prev:
+                    r0 = prev[0]
+                    base_ms = float(r0["execution_latency_ms"])
+                    base_to = bool(r0.get("timed_out"))
+                    if skip_fast_ms > 0 and not base_to and base_ms <= skip_fast_ms:
+                        continue
+                else:
+                    with psycopg.connect(pg_url(db, password)) as c0:
+                        with c0.cursor() as cur0:
+                            base_ms, base_cost, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
+                    base_ms = base_ms or float(timeout_s * 1000)
                     fh.write(json.dumps({
                         "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                         "benchmark": benchmark, "query_id": qid, "method_id": "random_hints", "round_index": 0,
@@ -251,11 +256,19 @@ async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int,
                         "execution_latency_ms": base_ms, "timed_out": base_to,
                     }) + "\n")
                     fh.flush()
-                if skip_fast_ms > 0 and not base_to and base_ms <= skip_fast_ms:
-                    continue
-                best_ms = base_ms
+                    if skip_fast_ms > 0 and not base_to and base_ms <= skip_fast_ms:
+                        continue
+                aliases = extract_aliases(sql)
+                best_ms = min(
+                    [base_ms]
+                    + [
+                        float(pr["execution_latency_ms"])
+                        for ri, pr in prev.items()
+                        if ri > 0 and pr.get("action_valid") and not pr.get("timed_out") and pr.get("execution_latency_ms") is not None
+                    ]
+                )
                 for r in range(1, fixed_k + 1):
-                    if r in done_by_q.get(qid, set()):
+                    if r in prev:
                         continue
                     parts: list[str] = []
                     if len(aliases) >= 2:
@@ -317,14 +330,17 @@ async def run_dta(benchmark: str, db: str, eval_db: str, password: str, timeout_
                     with c0.cursor() as cur0:
                         base_ms, base_cost, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
                 base_ms = base_ms or float(timeout_s * 1000)
-                dta = DatabaseTuningAdvisor(driver, max_index_size_mb=10_000, min_time_improvement=0.05)
+                dta = DatabaseTuningAdvisor(driver, budget_mb=10_000, min_time_improvement=0.05)
                 try:
-                    session = await dta.analyze_queries([sql])
+                    session = await dta.analyze_workload(query_list=[sql], max_index_size_mb=10_000)
+                    if session.error:
+                        print(f"  [WARN] DTA error on {qid}: {session.error}")
                     recs = [
                         {"table": rec.table, "columns": list(rec.columns), "using": getattr(rec, "using", "btree") or "btree"}
                         for rec in (session.recommendations or [])[:3]
                     ]
-                except Exception:
+                except Exception as exc:
+                    print(f"  [WARN] DTA exception on {qid}: {exc}")
                     recs = []
                 best_ms = base_ms
                 best_to = base_to
@@ -334,8 +350,8 @@ async def run_dta(benchmark: str, db: str, eval_db: str, password: str, timeout_
                         if ev["median_execution_ms"] < best_ms:
                             best_ms = ev["median_execution_ms"]
                             best_to = False
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f"  [WARN] DTA eval exception on {qid}: {exc}")
                 fh.write(json.dumps({
                     "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     "benchmark": benchmark, "query_id": qid, "method_id": "dta", "round_index": 0,
@@ -425,6 +441,8 @@ async def run_rule_rewriter(benchmark: str, db: str, password: str, timeout_s: i
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     load_dotenv(ROOT / ".env")
@@ -443,7 +461,8 @@ def main() -> None:
     db_map = {"job": "imdb", "tpch": "tpch", "stats_ceb": "stats_ceb"}
     eval_map = {"tpch": "tpch_eval", "stats_ceb": "stats_ceb_eval"}
     db = db_map[args.benchmark]
-    run_id = args.run_id or f"{args.baseline}_{args.benchmark}"
+    default_id = f"{args.baseline}_{args.benchmark}_k{args.fixed_rounds}" if args.baseline == "random_hints" else f"{args.baseline}_{args.benchmark}"
+    run_id = args.run_id or default_id
     out_dir = OUT_ROOT / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "queries.jsonl"

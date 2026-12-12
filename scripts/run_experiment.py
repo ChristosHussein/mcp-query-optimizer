@@ -85,7 +85,7 @@ Rules:
 2. Pure read-only SELECT or WITH ... SELECT only. No DDL/DML/temp tables.
 3. In Round 1, call get_table_stats first; test candidate rewrites with explain_query(sql=<your_rewrite>, analyze=False) (at most 2 tool calls per round) to verify syntax and lower estimated cost. Never use analyze=True.
 4. NEVER repeat a rewritten SQL query already tried in Previous Rounds History.
-5. End your turn with ONLY a valid JSON object inside ```json ... ```:
+5. End your turn with ONLY a valid JSON object inside ```json ... ``` (keep the SQL on a single line or escape newlines as \\n inside the JSON string):
    {"action_type": "rewrite", "sql": "WITH ... SELECT ...", "rationale": "1-2 sentence explanation of equivalence and speedup"}""",
 }
 
@@ -129,9 +129,12 @@ def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
         parsed.setdefault("indexes", [])
         parsed.setdefault("hints", "")
         return parsed
-    if phase == "D" and isinstance(parsed.get("sql"), str):
-        parsed.setdefault("action_type", "rewrite")
-        return parsed
+    if phase == "D":
+        sql_val = parsed.get("sql") or parsed.get("rewritten_sql") or parsed.get("query")
+        if isinstance(sql_val, str) and sql_val.strip():
+            parsed["sql"] = sql_val
+            parsed.setdefault("action_type", "rewrite")
+            return parsed
     return None
 
 
@@ -141,12 +144,12 @@ def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
     for raw in reversed(fenced):
         try:
-            norm = _normalize_proposal(json.loads(raw), phase)
+            norm = _normalize_proposal(json.loads(raw, strict=False), phase)
             if norm is not None:
                 return norm
         except json.JSONDecodeError:
             continue
-    dec = json.JSONDecoder()
+    dec = json.JSONDecoder(strict=False)
     for m in reversed(list(re.finditer(r"\{", text))):
         try:
             parsed, _ = dec.raw_decode(text, m.start())
@@ -155,6 +158,12 @@ def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None
                 return norm
         except json.JSONDecodeError:
             continue
+    if phase == "D":
+        sql_fenced = re.findall(r"```sql\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        for raw_sql in reversed(sql_fenced):
+            s = raw_sql.strip()
+            if re.match(r"^(?:WITH|SELECT)\b", s, flags=re.IGNORECASE):
+                return {"action_type": "rewrite", "sql": s, "rationale": "(extracted from sql fence)"}
     return None
 
 
@@ -566,9 +575,9 @@ async def run_query(
                     "model": args.model,
                     "messages": messages,
                     "temperature": args.temperature,
+                    "max_tokens": args.max_tokens,
+                    "presence_penalty": 0.3,
                 }
-                if args.num_ctx > 0:
-                    req["extra_body"] = {"options": {"num_ctx": args.num_ctx}}
                 if tools_allowed and openai_tools:
                     req["tools"] = openai_tools
                     req["tool_choice"] = "auto"
@@ -586,14 +595,21 @@ async def run_query(
 
                 msg = resp.choices[0].message
                 if not msg.tool_calls or not tools_allowed:
-                    final_text = msg.content or getattr(msg, "reasoning_content", None)
-                    # 1-shot JSON format nudge if model replied in prose without JSON
-                    if extract_json_proposal(final_text, phase) is None and final_text:
-                        messages.append({"role": "assistant", "content": final_text})
-                        messages.append({"role": "user", "content": "Output ONLY the single valid ```json ... ``` proposal object matching the schema."})
-                        req2: dict[str, Any] = {"model": args.model, "messages": messages, "temperature": args.temperature}
-                        if args.num_ctx > 0:
-                            req2["extra_body"] = {"options": {"num_ctx": args.num_ctx}}
+                    reasoning_txt = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
+                    final_text = msg.content or reasoning_txt
+                    # 1-shot JSON format nudge if model replied in prose or hit max_tokens during thinking
+                    if extract_json_proposal(final_text, phase) is None:
+                        snippet = (msg.content or reasoning_txt[-1500:])[:2000]
+                        if snippet:
+                            messages.append({"role": "assistant", "content": snippet})
+                        messages.append({"role": "user", "content": "Stop thinking and output ONLY the single valid ```json ... ``` proposal object matching the schema."})
+                        req2: dict[str, Any] = {
+                            "model": args.model,
+                            "messages": messages,
+                            "temperature": args.temperature,
+                            "max_tokens": 2048,
+                            "presence_penalty": 0.3,
+                        }
                         t1 = time.perf_counter()
                         resp2 = await call_llm_with_retry(client, req2)
                         cum_wall += (time.perf_counter() - t1) * 1000.0
@@ -793,7 +809,7 @@ def main() -> None:
     ap.add_argument("--timeout-s", type=int, default=180)
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.2)
-    ap.add_argument("--num-ctx", type=int, default=24576)
+    ap.add_argument("--max-tokens", type=int, default=4096)
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     ap.add_argument("--api-key-env", default="OLLAMA_API_KEY")
     ap.add_argument("--queries", nargs="*", default=None, help="Optional subset of query IDs")

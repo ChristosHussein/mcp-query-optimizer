@@ -37,12 +37,16 @@ def test_unit_helpers() -> None:
     )
     assert normalize_hint_block("Leading(((a b) c))") == "/*+ Leading(((a b) c)) */"
     assert normalize_hint_block("Leading(a b c d)") == "/*+ Leading(a b c d) */"
+    assert normalize_hint_block("HashJoin(((pl p) c) b) NoNestLoop((pl p))") == "/*+ HashJoin(pl p c b) NoNestLoop(pl p) */"
 
     # pglast AST validation for plain, functional (TPC-H q22 substring), and partial indexes
     ddl_expr = format_and_validate_index_ddl(
         "tmp_idx_0", "customer", ["substring(c_phone FROM 1 FOR 2)", "c_acctbal"], using="btree", where="c_acctbal > 0"
     )
     assert "((substring(c_phone FROM 1 FOR 2)), c_acctbal) WHERE c_acctbal > 0" in ddl_expr
+    # Mixed-case STATS-CEB table names (postLinks -> postlinks)
+    ddl_mixed = format_and_validate_index_ddl("tmp_idx_1", "postLinks", ["postid", "relatedpostid"])
+    assert "ON postlinks USING btree (postid, relatedpostid)" in ddl_mixed
     for bad_idx in [
         ("customer", ["c_acctbal); DROP TABLE customer; --"], None),
         ("customer", ["(SELECT max(c_acctbal) FROM customer)"], None),
