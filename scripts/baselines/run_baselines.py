@@ -276,11 +276,7 @@ def run_llmsteer(
     if bao_arm_jsonl:
         arm_path = Path(bao_arm_jsonl)
     else:
-        candidates = [
-            OUT_ROOT / f"bao_oracle_{benchmark}" / "arm_latencies.jsonl",
-            OUT_ROOT / f"bao_oracle_all48_{benchmark}_v1" / "arm_latencies.jsonl",
-        ]
-        arm_path = next((p for p in candidates if p.exists()), candidates[0])
+        arm_path = OUT_ROOT / f"bao_oracle_{benchmark}" / "arm_latencies.jsonl"
     if not arm_path.exists():
         raise FileNotFoundError(f"Missing Bao per-arm latencies file: {arm_path}. Run --baseline bao_oracle --benchmark {benchmark} first.")
 

@@ -101,10 +101,10 @@ noise_and_variance_control:
 
 non_llm_baselines:
   pre_existing_frozen:
-    - "results/baselines/pg_default_job_v1 (JOB 113q)"
-    - "results/baselines/pg_default_tpch_v1 (TPC-H 22q)"
-    - "results/baselines/bao_oracle_all48_job_v1 (JOB 113q, 49 arms)"
-    - "results/baselines/llmsteer_job_v1 (JOB 113q, 10-fold CV)"
+    - "results/baselines/pg_default_job (JOB 113q)"
+    - "results/baselines/pg_default_tpch (TPC-H 22q)"
+    - "results/baselines/bao_oracle_job (JOB 113q, 49 arms)"
+    - "results/baselines/llmsteer_job (JOB 113q, 10-fold CV)"
   new_baselines_to_run:
     - "pg_default_stats_ceb (STATS-CEB 146q)"
     - "pg_dp_job (JOB 113q, join_collapse_limit=20, from_collapse_limit=20)"

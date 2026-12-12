@@ -16,10 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 BASELINES = [
     # Full end-to-end reproducibility: pre-existing frozen baselines auto-skip via --resume when already present,
     # and run cleanly from scratch on any fresh clone of the repository!
-    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "job", "--timeout-s", "180", "--run-id", "pg_default_job_v1", "--resume"],
-    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "tpch", "--timeout-s", "180", "--run-id", "pg_default_tpch_v1", "--resume"],
-    ["scripts/baselines/run_baselines.py", "--baseline", "bao_oracle", "--benchmark", "job", "--timeout-s", "180", "--run-id", "bao_oracle_all48_job_v1", "--resume"],
-    ["scripts/baselines/run_baselines.py", "--baseline", "llmsteer", "--benchmark", "job", "--bao-arm-jsonl", "results/baselines/bao_oracle_all48_job_v1/arm_latencies.jsonl", "--run-id", "llmsteer_job_v1", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "job", "--timeout-s", "180", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "tpch", "--timeout-s", "180", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "bao_oracle", "--benchmark", "job", "--timeout-s", "180", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "llmsteer", "--benchmark", "job", "--resume"],
     # Fast PostgreSQL defaults & exhaustive DP planner
     ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "stats_ceb", "--timeout-s", "60", "--resume"],
     ["scripts/baselines/run_baselines.py", "--baseline", "pg_dp", "--benchmark", "job", "--timeout-s", "180", "--resume"],

@@ -29,7 +29,16 @@ REPO = Path(__file__).resolve().parent.parent
 RESULTS = REPO / "results"
 ARCHIVE_RESULTS = REPO / "archive" / "results"
 
+LEGACY_BASELINE_ALIASES = {
+    "pg_default_job_v1": "pg_default_job",
+    "pg_default_tpch_v1": "pg_default_tpch",
+    "bao_oracle_all48_job_v1": "bao_oracle_job",
+    "llmsteer_job_v1": "llmsteer_job",
+}
+
+
 def resolve_run_jsonl(run_id: str) -> Path:
+    rid = LEGACY_BASELINE_ALIASES.get(run_id, run_id)
     for base, tier in (
         (RESULTS, "baselines"),
         (RESULTS, "experiments"),
@@ -37,7 +46,7 @@ def resolve_run_jsonl(run_id: str) -> Path:
         (ARCHIVE_RESULTS, "v2"),
         (ARCHIVE_RESULTS, "v3"),
     ):
-        cand = base / tier / run_id / "queries.jsonl"
+        cand = base / tier / rid / "queries.jsonl"
         if cand.exists():
             return cand
     raise FileNotFoundError(f"Run not found: {run_id}")
@@ -46,11 +55,11 @@ FROZEN_HASHES: dict[str, tuple[str, int | None]] = {
     "archive/contracts/measurement_contract_v1.yaml": ("D59EE68292BFCE02E7F6C292EFAC8F9A77AEC0B3609EFFDF1A82E697D8615FD7", None),
     "archive/contracts/measurement_contract_v2.yaml": ("5299C3188553F5231155DD4B76BC83D80FD0E1EA6912B6DA8A32750DAB2C3F75", None),
     "archive/contracts/measurement_contract_v3.yaml": ("CC4383171C4B05D1746F88B8CEE101E57D17677A802DC1EA35F5418DEC7272F6", None),
-    "results/baselines/pg_default_job_v1/queries.jsonl": ("E5D43F81C62D4B5038AE4CB50A3A749D8424CE5C466EAC1A79FD79518150EC66", 113),
-    "results/baselines/pg_default_tpch_v1/queries.jsonl": ("5D3A7327730BCA49F353FEE1BF7587D39DE8644B1F6C8F625FD50511376A2EB2", 22),
-    "results/baselines/bao_oracle_all48_job_v1/queries.jsonl": ("DC32C9E73AA7D3830D0F67C261235B3EEFDA14A7E10A31996B5CB3E8AAEE7AA5", 113),
-    "results/baselines/bao_oracle_all48_job_v1/arm_latencies.jsonl": ("49CE004A2E4DC745191ECAF88351F76B77375B55A5211D6858155E57EE4D394B", 5537),
-    "results/baselines/llmsteer_job_v1/queries.jsonl": ("F0BE6D451AFEC63C7739D4FCEE75D18DEF520E85A8AF15BC6F1246832FBA0760", 113),
+    "results/baselines/pg_default_job/queries.jsonl": ("E5D43F81C62D4B5038AE4CB50A3A749D8424CE5C466EAC1A79FD79518150EC66", 113),
+    "results/baselines/pg_default_tpch/queries.jsonl": ("5D3A7327730BCA49F353FEE1BF7587D39DE8644B1F6C8F625FD50511376A2EB2", 22),
+    "results/baselines/bao_oracle_job/queries.jsonl": ("DC32C9E73AA7D3830D0F67C261235B3EEFDA14A7E10A31996B5CB3E8AAEE7AA5", 113),
+    "results/baselines/bao_oracle_job/arm_latencies.jsonl": ("49CE004A2E4DC745191ECAF88351F76B77375B55A5211D6858155E57EE4D394B", 5537),
+    "results/baselines/llmsteer_job/queries.jsonl": ("F0BE6D451AFEC63C7739D4FCEE75D18DEF520E85A8AF15BC6F1246832FBA0760", 113),
     "archive/results/v1/mcp_single_shot_tpch_v1/queries.jsonl": ("905FCE852C245A21023474F305510AE4EAB5181805DC9123EFDA771B0FB17D9A", None),
     "archive/results/v1/mcp_iter_cheap_tpch_v1/queries.jsonl": ("566B6EE3032772AA57D63380B6D4D32A2F2AF870788B95ACD18C944B3DCAB316", None),
     "archive/results/v1/mcp_iter_hybrid_tpch_v1/queries.jsonl": ("2EF50F45871B308848BA700F732E366C5AE81220902E762865D49D603B1E5F0A", None),
