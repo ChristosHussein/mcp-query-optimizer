@@ -14,6 +14,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 BASELINES = [
+    # Full end-to-end reproducibility: pre-existing frozen baselines auto-skip via --resume when already present,
+    # and run cleanly from scratch on any fresh clone of the repository!
+    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "job", "--timeout-s", "180", "--run-id", "pg_default_job_v1", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "tpch", "--timeout-s", "180", "--run-id", "pg_default_tpch_v1", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "bao_oracle", "--benchmark", "job", "--timeout-s", "180", "--run-id", "bao_oracle_all48_job_v1", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "llmsteer", "--benchmark", "job", "--bao-arm-jsonl", "results/baselines/bao_oracle_all48_job_v1/arm_latencies.jsonl", "--run-id", "llmsteer_job_v1", "--resume"],
     # Fast PostgreSQL defaults & exhaustive DP planner
     ["scripts/baselines/run_baselines.py", "--baseline", "pg_default", "--benchmark", "stats_ceb", "--timeout-s", "60", "--resume"],
     ["scripts/baselines/run_baselines.py", "--baseline", "pg_dp", "--benchmark", "job", "--timeout-s", "180", "--resume"],
@@ -25,8 +31,9 @@ BASELINES = [
     # Non-LLM Greedy DTA index advisor (Phase B/C baseline)
     ["scripts/baselines/run_baselines.py", "--baseline", "dta", "--benchmark", "tpch", "--timeout-s", "180", "--resume"],
     ["scripts/baselines/run_baselines.py", "--baseline", "dta", "--benchmark", "stats_ceb", "--timeout-s", "60", "--resume"],
-    # Bao Oracle (49 arms) on STATS-CEB (JOB already frozen in results/baselines/bao_oracle_all48_job_v1)
+    # Bao Oracle (49 arms + arm_latencies.jsonl) & LLMSteer (10-fold CV) on STATS-CEB
     ["scripts/baselines/run_baselines.py", "--baseline", "bao_oracle", "--benchmark", "stats_ceb", "--timeout-s", "60", "--resume"],
+    ["scripts/baselines/run_baselines.py", "--baseline", "llmsteer", "--benchmark", "stats_ceb", "--bao-arm-jsonl", "results/baselines/bao_oracle_stats_ceb/arm_latencies.jsonl", "--resume"],
     # Budget-matched K=20 Random Hints (Phase A baseline)
     ["scripts/baselines/run_baselines.py", "--baseline", "random_hints", "--benchmark", "job", "--fixed-rounds", "20", "--timeout-s", "180", "--resume"],
     ["scripts/baselines/run_baselines.py", "--baseline", "random_hints", "--benchmark", "stats_ceb", "--fixed-rounds", "20", "--timeout-s", "60", "--resume"],

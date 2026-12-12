@@ -3,7 +3,8 @@
 Baselines supported (--baseline):
   pg_default    : Unmodified PostgreSQL 16 (warm-up + 3 timed runs, median)
   pg_dp         : PostgreSQL with exhaustive DP join search (join_collapse_limit=20, from_collapse_limit=20)
-  bao_oracle    : 49-arm theoretical upper bound over PG's 6 binary join/scan switches (plan-hash deduplicated)
+  bao_oracle    : 49-arm theoretical upper bound over PG's 6 binary join/scan switches (plan-hash deduplicated + arm_latencies.jsonl)
+  llmsteer      : LLMSteer (Akioyamen et al., 2024) — 10-fold CV PCA + RBF-SVM over SQL embeddings + Bao arm latencies
   random_hints  : Budget-matched K-round random valid pg_hint_plan search (proves LLM reasoning > blind search)
   dta           : Non-LLM greedy HypoPG -> *_eval index advisor (DatabaseTuningAdvisor)
   rule_rewriter : Deterministic rule-based SQL rewriter (IN->EXISTS / ANY(ARRAY) / CTE pushdown) with equivalence check
@@ -130,6 +131,9 @@ def run_pg_baseline(benchmark: str, db: str, password: str, mode: str, timeout_s
     commit = git_commit()
     run_id = out_path.parent.name
     queries = load_queries(benchmark, subset)
+    if resume and len(done) >= len(queries):
+        print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
+        return
     print(f"=== {run_id} ({len(queries)}q, timeout={timeout_s}s) ===")
     with psycopg.connect(pg_url(db, password)) as conn, out_path.open("a" if resume else "w", encoding="utf-8") as fh:
         with conn.cursor() as cur:
@@ -162,8 +166,13 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
     commit = git_commit()
     run_id = out_path.parent.name
     queries = load_queries(benchmark, subset)
-    print(f"=== {run_id} ({len(queries)}q x {len(arms)} arms, plan-dedup) ===")
-    with psycopg.connect(pg_url(db, password)) as conn, out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+    if resume and len(done) >= len(queries):
+        print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
+        return
+    arm_path = out_path.parent / "arm_latencies.jsonl"
+    print(f"=== {run_id} ({len(queries)}q x {len(arms)} arms, plan-dedup + arm_latencies.jsonl) ===")
+    mode = "a" if resume else "w"
+    with psycopg.connect(pg_url(db, password)) as conn, out_path.open(mode, encoding="utf-8") as fh, arm_path.open(mode, encoding="utf-8") as afh:
         with conn.cursor() as cur:
             for qid, sql in queries:
                 if qid in done:
@@ -173,6 +182,7 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
                 default_ms: float | None = None
                 best_ms: float = float(timeout_s * 1000)
                 best_arm = "default"
+                arm_rows: list[dict[str, Any]] = []
                 for idx, cfg in enumerate(arms):
                     sets = [f"SET LOCAL {k} = {'on' if v else 'off'}" for k, v in cfg.items()]
                     disabled = ",".join(f"no_{k.replace('enable_', '')}" for k, v in cfg.items() if not v) or "default"
@@ -196,8 +206,16 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
                     if ph in seen_hashes:
                         lat = seen_hashes[ph][0]
                     else:
-                        cap_ms = int(min(timeout_s * 1000, max(15_000, best_ms * 2.5))) if idx > 0 and default_ms else timeout_s * 1000
-                        lat, _, _ = timed_explain(cur, sql, cap_ms, warmup=1, runs=1, extra_sets=sets)
+                        if idx == 0 or default_ms is None:
+                            lat, _, _ = timed_explain(cur, sql, timeout_s * 1000, warmup=1, runs=1, extra_sets=sets)
+                        else:
+                            # Fast bad-arm short-circuit: if single warm-up already exceeds 1.25x best_ms (or cap), skip redundant 2nd run
+                            cap_ms = int(min(timeout_s * 1000, max(5_000, best_ms * 2.0)))
+                            w_lat, _, w_to = timed_explain(cur, sql, cap_ms, warmup=0, runs=1, extra_sets=sets)
+                            if w_to or w_lat is None or w_lat > best_ms * 1.25:
+                                lat = w_lat if w_lat is not None else float(cap_ms)
+                            else:
+                                lat, _, _ = timed_explain(cur, sql, cap_ms, warmup=0, runs=1, extra_sets=sets)
                         lat = lat if lat is not None else float(timeout_s * 1000)
                         seen_hashes[ph] = (lat, disabled)
                     if idx == 0:
@@ -205,6 +223,13 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
                     if lat < best_ms:
                         best_ms = lat
                         best_arm = disabled
+                    arm_rows.append({
+                        "query_id": qid, "arm_index": idx, "arm_label": disabled,
+                        "execution_latency_ms": round(float(lat), 3),
+                    })
+                for ar in arm_rows:
+                    afh.write(json.dumps(ar) + "\n")
+                afh.flush()
                 rec = {
                     "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                     "benchmark": benchmark, "query_id": qid, "method_id": "bao_oracle", "round_index": 0,
@@ -216,6 +241,163 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
                 fh.write(json.dumps(rec) + "\n")
                 fh.flush()
                 print(f"  [{qid:6s}] {default_ms:8.1f} -> {best_ms:8.1f} ms ({default_ms/max(best_ms,0.01):5.2f}x) | uniq={len(seen_hashes)} | {best_arm}")
+
+
+def run_llmsteer(
+    benchmark: str,
+    out_path: Path,
+    bao_arm_jsonl: str | None,
+    embed_model: str,
+    folds: int,
+    seed: int,
+    resume: bool,
+) -> None:
+    """LLMSteer baseline (Akioyamen et al., 2024): PCA + RBF-SVM 10-fold CV over SQL embeddings & Bao arm latencies."""
+    from collections import defaultdict
+    import numpy as np
+    from sklearn.decomposition import PCA
+    from sklearn.metrics import accuracy_score
+    from sklearn.metrics import precision_score
+    from sklearn.metrics import recall_score
+    from sklearn.metrics import roc_auc_score
+    from sklearn.model_selection import StratifiedKFold
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.svm import SVC
+
+    queries = load_queries(benchmark, None)
+    run_id = out_path.parent.name
+    if resume and out_path.exists():
+        done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+        if len(done) >= len(queries):
+            print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
+            return
+
+    if bao_arm_jsonl:
+        arm_path = Path(bao_arm_jsonl)
+    else:
+        candidates = [
+            OUT_ROOT / f"bao_oracle_{benchmark}" / "arm_latencies.jsonl",
+            OUT_ROOT / f"bao_oracle_all48_{benchmark}_v1" / "arm_latencies.jsonl",
+        ]
+        arm_path = next((p for p in candidates if p.exists()), candidates[0])
+    if not arm_path.exists():
+        raise FileNotFoundError(f"Missing Bao per-arm latencies file: {arm_path}. Run --baseline bao_oracle --benchmark {benchmark} first.")
+
+    by_q: dict[str, dict[int, tuple[str, float]]] = defaultdict(dict)
+    for line in arm_path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            row = json.loads(line)
+            by_q[row["query_id"]][int(row["arm_index"])] = (row["arm_label"], float(row["execution_latency_ms"]))
+
+    query_ids = sorted(by_q.keys())
+    sql_map = dict(queries)
+    sqls = [sql_map[qid] for qid in query_ids]
+
+    all_arm_ids = sorted({a for m in by_q.values() for a in m if a != 0})
+    best_alt_arm = -1
+    best_alt_label = ""
+    best_pot_total = float("inf")
+    for arm_id in all_arm_ids:
+        if any(arm_id not in by_q[q] for q in query_ids):
+            continue
+        pot_total = sum(min(by_q[q][0][1], by_q[q][arm_id][1]) for q in query_ids)
+        if pot_total < best_pot_total:
+            best_pot_total = pot_total
+            best_alt_arm = arm_id
+            best_alt_label = by_q[query_ids[0]][arm_id][0]
+
+    pg_ms = np.array([by_q[q][0][1] for q in query_ids], dtype=np.float64)
+    alt_ms = np.array([by_q[q][best_alt_arm][1] for q in query_ids], dtype=np.float64)
+    y = (alt_ms < pg_ms).astype(int)
+    print(f"=== {run_id} ({len(query_ids)}q, alt arm {best_alt_arm} '{best_alt_label}': {int(y.sum())}/{len(y)} faster) ===")
+
+    cache_path = ROOT / "results" / "cache" / f"{benchmark}_embeddings_{embed_model}.npz"
+    if cache_path.exists():
+        data = np.load(cache_path, allow_pickle=True)
+        if list(data["query_ids"]) == query_ids and str(data["model"]) == embed_model:
+            X = np.asarray(data["embeddings"], dtype=np.float32)
+            print(f"Loaded cached embeddings from {cache_path}")
+        else:
+            X = None
+    else:
+        X = None
+
+    if X is None:
+        if not os.environ.get("GEMINI_API_KEY"):
+            raise RuntimeError("Missing GEMINI_API_KEY and no cached embeddings file found.")
+        from google import genai
+
+        client = genai.Client()
+        vecs: list[list[float]] = []
+        for i in range(0, len(sqls), 20):
+            batch = sqls[i : i + 20]
+            for attempt in range(5):
+                try:
+                    resp = client.models.embed_content(model=embed_model, contents=batch)
+                    break
+                except Exception as exc:
+                    if "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+                        time.sleep(30 * (attempt + 1))
+                    else:
+                        raise
+            for emb in resp.embeddings:
+                vecs.append(list(emb.values))
+        X = np.asarray(vecs, dtype=np.float32)
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(cache_path, query_ids=np.asarray(query_ids), model=embed_model, embeddings=X)
+        print(f"Computed and cached {X.shape} embeddings to {cache_path}")
+
+    n_splits = min(folds, int(min(y.sum(), (1 - y).sum())))
+    if n_splits < 2:
+        oof_pred = np.zeros(len(y), dtype=int)
+        oof_score = np.zeros(len(y), dtype=np.float64)
+    else:
+        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+        oof_pred = np.zeros(len(y), dtype=int)
+        oof_score = np.zeros(len(y), dtype=np.float64)
+        for train_idx, test_idx in skf.split(X, y):
+            n_comp = min(50, len(train_idx) - 1, X.shape[1])
+            clf = make_pipeline(
+                StandardScaler(),
+                PCA(n_components=n_comp, random_state=seed),
+                SVC(kernel="rbf", C=1.0, class_weight="balanced", probability=True, random_state=seed),
+            )
+            clf.fit(X[train_idx], y[train_idx])
+            oof_pred[test_idx] = clf.predict(X[test_idx])
+            oof_score[test_idx] = clf.predict_proba(X[test_idx])[:, 1]
+
+    steer_ms = np.where(oof_pred == 1, alt_ms, pg_ms)
+    opt_binary_ms = np.minimum(pg_ms, alt_ms)
+    commit = git_commit()
+
+    with out_path.open("w", encoding="utf-8") as fh:
+        for i, qid in enumerate(query_ids):
+            fh.write(json.dumps({
+                "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "benchmark": benchmark, "query_id": qid, "method_id": "llmsteer_baseline", "round_index": 0,
+                "proposed_action": best_alt_label if oof_pred[i] == 1 else "default", "action_valid": True,
+                "execution_latency_ms": round(float(steer_ms[i]), 3),
+                "pg_default_latency_ms": round(float(pg_ms[i]), 3),
+                "alt_latency_ms": round(float(alt_ms[i]), 3),
+                "true_label": int(y[i]), "pred_label": int(oof_pred[i]), "pred_prob": round(float(oof_score[i]), 4),
+                "timed_out": False, "llm_calls": 1, "prompt_tokens": 0, "completion_tokens": 0,
+            }) + "\n")
+
+    summary = {
+        "run_id": run_id, "git_commit": commit, "benchmark": benchmark, "method_id": "llmsteer_baseline",
+        "embed_model": embed_model, "alt_arm_index": best_alt_arm, "alt_arm_label": best_alt_label,
+        "query_count": len(query_ids),
+        "pg_default_total_s": round(float(pg_ms.sum()) / 1000.0, 3),
+        "llmsteer_total_s": round(float(steer_ms.sum()) / 1000.0, 3),
+        "binary_optimal_total_s": round(float(opt_binary_ms.sum()) / 1000.0, 3),
+        "accuracy": round(float(accuracy_score(y, oof_pred)), 4),
+        "precision": round(float(precision_score(y, oof_pred, zero_division=0)), 4),
+        "recall": round(float(recall_score(y, oof_pred, zero_division=0)), 4),
+        "auroc": round(float(roc_auc_score(y, oof_score)), 4) if len(set(y)) > 1 else None,
+    }
+    (out_path.parent / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"  Summary: pg_default={summary['pg_default_total_s']}s -> llmsteer={summary['llmsteer_total_s']}s (acc={summary['accuracy']}, auroc={summary['auroc']})")
 
 
 async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int, timeout_s: int, skip_fast_ms: float, out_path: Path, subset: list[str] | None, resume: bool, seed: int = 42) -> None:
@@ -448,11 +630,15 @@ def main() -> None:
     load_dotenv(ROOT / ".env")
     password = os.environ.get("POSTGRES_PASSWORD", "postgres")
     ap = argparse.ArgumentParser(description="Non-LLM Baselines Runner")
-    ap.add_argument("--baseline", required=True, choices=["pg_default", "pg_dp", "bao_oracle", "random_hints", "dta", "rule_rewriter"])
+    ap.add_argument("--baseline", required=True, choices=["pg_default", "pg_dp", "bao_oracle", "llmsteer", "random_hints", "dta", "rule_rewriter"])
     ap.add_argument("--benchmark", required=True, choices=["job", "tpch", "stats_ceb"])
     ap.add_argument("--fixed-rounds", type=int, default=20)
     ap.add_argument("--skip-fast-ms", type=float, default=50.0)
     ap.add_argument("--timeout-s", type=int, default=180)
+    ap.add_argument("--bao-arm-jsonl", default=None, help="Optional explicit arm_latencies.jsonl for llmsteer")
+    ap.add_argument("--embed-model", default="gemini-embedding-001")
+    ap.add_argument("--folds", type=int, default=10)
+    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--queries", nargs="*", default=None)
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--resume", action="store_true")
@@ -471,6 +657,8 @@ def main() -> None:
         run_pg_baseline(args.benchmark, db, password, args.baseline, args.timeout_s, out_path, args.queries, args.resume)
     elif args.baseline == "bao_oracle":
         run_bao_oracle(args.benchmark, db, password, args.timeout_s, out_path, args.queries, args.resume)
+    elif args.baseline == "llmsteer":
+        run_llmsteer(args.benchmark, out_path, args.bao_arm_jsonl, args.embed_model, args.folds, args.seed, args.resume)
     elif args.baseline == "random_hints":
         asyncio.run(run_random_hints(args.benchmark, db, password, args.fixed_rounds, args.timeout_s, args.skip_fast_ms, out_path, args.queries, args.resume))
     elif args.baseline == "dta":
