@@ -1,0 +1,464 @@
+"""Non-LLM Baselines Runner across JOB (113q), TPC-H (22q), and STATS-CEB (146q).
+
+Baselines supported (--baseline):
+  pg_default    : Unmodified PostgreSQL 16 (warm-up + 3 timed runs, median)
+  pg_dp         : PostgreSQL with exhaustive DP join search (join_collapse_limit=20, from_collapse_limit=20)
+  bao_oracle    : 49-arm theoretical upper bound over PG's 6 binary join/scan switches (plan-hash deduplicated)
+  random_hints  : Budget-matched K-round random valid pg_hint_plan search (proves LLM reasoning > blind search)
+  dta           : Non-LLM greedy HypoPG -> *_eval index advisor (DatabaseTuningAdvisor)
+  rule_rewriter : Deterministic rule-based SQL rewriter (IN->EXISTS / ANY(ARRAY) / CTE pushdown) with equivalence check
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import itertools
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from datetime import timezone
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from dotenv import load_dotenv
+from psycopg.rows import dict_row
+
+from postgres_mcp.advisory import cleanup_orphan_eval_indexes
+from postgres_mcp.advisory import evaluate_real_indexes
+from postgres_mcp.advisory import evaluate_sql_rewrite
+from postgres_mcp.advisory import explain_with_hints
+from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
+from postgres_mcp.sql import DbConnPool
+from postgres_mcp.sql import SqlDriver
+
+ROOT = Path(__file__).resolve().parents[2]
+BENCHMARKS = ROOT / "benchmarks"
+GT_DIR = ROOT / "results" / "cache" / "ground_truth"
+OUT_ROOT = ROOT / "results" / "baselines"
+
+BAO_FLAGS = [
+    "enable_hashjoin",
+    "enable_mergejoin",
+    "enable_nestloop",
+    "enable_seqscan",
+    "enable_indexscan",
+    "enable_indexonlyscan",
+]
+
+
+def git_commit() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    except Exception:
+        return "unknown"
+
+
+def pg_url(db: str, password: str) -> str:
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "postgres")
+    return f"postgresql://{user}:{password}@{host}:{port}/{db}"
+
+
+def load_queries(benchmark: str, subset: list[str] | None = None) -> list[tuple[str, str]]:
+    qdir = BENCHMARKS / benchmark / "queries"
+    qs = [(p.stem, p.read_text(encoding="utf-8")) for p in sorted(qdir.glob("*.sql"))]
+    if subset:
+        want = set(subset)
+        qs = [(q, s) for q, s in qs if q in want]
+    return qs
+
+
+def extract_aliases(sql: str) -> list[str]:
+    """Extract table aliases from FROM / JOIN clauses (returns base table name if unaliased)."""
+    aliases: list[str] = []
+    # Match: FROM/JOIN table [AS] alias
+    for m in re.finditer(
+        r"\b(?:FROM|JOIN|,)\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+(?:AS\s+)?([a-zA-Z_][a-zA-Z0-9_]*))?",
+        sql,
+        flags=re.IGNORECASE,
+    ):
+        tbl, al = m.group(1), m.group(2)
+        kw = {"WHERE", "ON", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "AND", "OR", "SELECT", "SET"}
+        if tbl.upper() in kw:
+            continue
+        chosen = al if (al and al.upper() not in kw) else tbl
+        if chosen not in aliases:
+            aliases.append(chosen)
+    return aliases
+
+
+def timed_explain(cur: psycopg.Cursor, sql: str, timeout_ms: int, warmup: int, runs: int, extra_sets: list[str] | None = None) -> tuple[float | None, float | None, bool]:
+    clean = sql.strip().rstrip(";")
+    try:
+        with cur.connection.transaction():
+            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+            cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+            for stmt in (extra_sets or []):
+                cur.execute(stmt)
+            for _ in range(warmup):
+                cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean}")
+                cur.fetchone()
+            lats: list[float] = []
+            cost: float | None = None
+            for _ in range(runs):
+                cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean}")
+                pj = cur.fetchone()[0][0]
+                lats.append(float(pj["Execution Time"]))
+                cost = float(pj["Plan"].get("Total Cost", 0.0))
+            lats.sort()
+            return round(lats[len(lats) // 2], 3), cost, False
+    except Exception as exc:
+        if "timeout" in str(exc).lower() or "canceling" in str(exc).lower():
+            return float(timeout_ms), None, True
+        raise
+
+
+def run_pg_baseline(benchmark: str, db: str, password: str, mode: str, timeout_s: int, out_path: Path, subset: list[str] | None, resume: bool) -> None:
+    done = set()
+    if resume and out_path.exists():
+        done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    extra = ["SET LOCAL join_collapse_limit = 20", "SET LOCAL from_collapse_limit = 20"] if mode == "pg_dp" else []
+    commit = git_commit()
+    run_id = out_path.parent.name
+    queries = load_queries(benchmark, subset)
+    print(f"=== {run_id} ({len(queries)}q, timeout={timeout_s}s) ===")
+    with psycopg.connect(pg_url(db, password)) as conn, out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+        with conn.cursor() as cur:
+            for qid, sql in queries:
+                if qid in done:
+                    continue
+                lat, cost, to = timed_explain(cur, sql, timeout_s * 1000, warmup=1, runs=3, extra_sets=extra)
+                rec = {
+                    "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "benchmark": benchmark, "query_id": qid, "method_id": mode, "round_index": 0,
+                    "proposed_action": "; ".join(extra) if extra else None, "action_valid": True,
+                    "estimated_cost": cost, "execution_latency_ms": lat, "timed_out": to,
+                    "llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                }
+                fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+                print(f"  [{qid:6s}] {lat:9.1f} ms {'[TO]' if to else ''}")
+
+
+def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_path: Path, subset: list[str] | None, resume: bool) -> None:
+    done = set()
+    if resume and out_path.exists():
+        done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    # 49 non-empty flag arms (at least one join & one scan enabled)
+    arms: list[dict[str, bool]] = []
+    for bits in itertools.product([True, False], repeat=6):
+        cfg = dict(zip(BAO_FLAGS, bits))
+        if any(cfg[f] for f in BAO_FLAGS[:3]) and any(cfg[f] for f in BAO_FLAGS[3:]):
+            arms.append(cfg)
+    commit = git_commit()
+    run_id = out_path.parent.name
+    queries = load_queries(benchmark, subset)
+    print(f"=== {run_id} ({len(queries)}q x {len(arms)} arms, plan-dedup) ===")
+    with psycopg.connect(pg_url(db, password)) as conn, out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+        with conn.cursor() as cur:
+            for qid, sql in queries:
+                if qid in done:
+                    continue
+                clean = sql.strip().rstrip(";")
+                seen_hashes: dict[str, tuple[float, str]] = {}
+                default_ms: float | None = None
+                best_ms: float = float(timeout_s * 1000)
+                best_arm = "default"
+                for idx, cfg in enumerate(arms):
+                    sets = [f"SET LOCAL {k} = {'on' if v else 'off'}" for k, v in cfg.items()]
+                    disabled = ",".join(f"no_{k.replace('enable_', '')}" for k, v in cfg.items() if not v) or "default"
+                    # Fast EXPLAIN plan hash deduplication
+                    try:
+                        with conn.transaction():
+                            cur.execute("SET LOCAL TRANSACTION READ ONLY")
+                            for s in sets:
+                                cur.execute(s)
+                            cur.execute(f"EXPLAIN (FORMAT JSON) {clean}")
+                            plan_struct = cur.fetchone()[0][0]["Plan"]
+                    except Exception:
+                        continue
+                    def _strip_costs(node: Any) -> Any:
+                        if isinstance(node, dict):
+                            return {k: _strip_costs(v) for k, v in node.items() if k in ("Node Type", "Relation Name", "Alias", "Index Name", "Join Type", "Plans")}
+                        if isinstance(node, list):
+                            return [_strip_costs(x) for x in node]
+                        return node
+                    ph = hashlib.md5(json.dumps(_strip_costs(plan_struct), sort_keys=True).encode()).hexdigest()
+                    if ph in seen_hashes:
+                        lat = seen_hashes[ph][0]
+                    else:
+                        cap_ms = int(min(timeout_s * 1000, max(15_000, best_ms * 2.5))) if idx > 0 and default_ms else timeout_s * 1000
+                        lat, _, _ = timed_explain(cur, sql, cap_ms, warmup=1, runs=1, extra_sets=sets)
+                        lat = lat if lat is not None else float(timeout_s * 1000)
+                        seen_hashes[ph] = (lat, disabled)
+                    if idx == 0:
+                        default_ms = lat
+                    if lat < best_ms:
+                        best_ms = lat
+                        best_arm = disabled
+                rec = {
+                    "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "benchmark": benchmark, "query_id": qid, "method_id": "bao_oracle", "round_index": 0,
+                    "proposed_action": best_arm, "action_valid": True,
+                    "default_latency_ms": default_ms, "execution_latency_ms": best_ms,
+                    "unique_plans_tested": len(seen_hashes), "timed_out": best_ms >= timeout_s * 1000,
+                    "llm_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                }
+                fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+                print(f"  [{qid:6s}] {default_ms:8.1f} -> {best_ms:8.1f} ms ({default_ms/max(best_ms,0.01):5.2f}x) | uniq={len(seen_hashes)} | {best_arm}")
+
+
+async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int, timeout_s: int, skip_fast_ms: float, out_path: Path, subset: list[str] | None, resume: bool, seed: int = 42) -> None:
+    rng = random.Random(seed)
+    done_by_q: dict[str, set[int]] = {}
+    if resume and out_path.exists():
+        for l in out_path.read_text(encoding="utf-8").splitlines():
+            if l.strip():
+                r = json.loads(l)
+                done_by_q.setdefault(r["query_id"], set()).add(r["round_index"])
+    pool = DbConnPool(pg_url(db, password))
+    await pool.pool_connect()
+    commit = git_commit()
+    run_id = out_path.parent.name
+    queries = load_queries(benchmark, subset)
+    print(f"=== {run_id} ({len(queries)}q x K={fixed_k} random valid hints, seed={seed}) ===")
+    try:
+        with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+            for qid, sql in queries:
+                if fixed_k in done_by_q.get(qid, set()):
+                    continue
+                aliases = extract_aliases(sql)
+                # Baseline R0
+                with psycopg.connect(pg_url(db, password)) as c0:
+                    with c0.cursor() as cur0:
+                        base_ms, base_cost, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
+                base_ms = base_ms or float(timeout_s * 1000)
+                if 0 not in done_by_q.get(qid, set()):
+                    fh.write(json.dumps({
+                        "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "benchmark": benchmark, "query_id": qid, "method_id": "random_hints", "round_index": 0,
+                        "proposed_action": None, "action_valid": True, "estimated_cost": base_cost,
+                        "execution_latency_ms": base_ms, "timed_out": base_to,
+                    }) + "\n")
+                    fh.flush()
+                if skip_fast_ms > 0 and not base_to and base_ms <= skip_fast_ms:
+                    continue
+                best_ms = base_ms
+                for r in range(1, fixed_k + 1):
+                    if r in done_by_q.get(qid, set()):
+                        continue
+                    parts: list[str] = []
+                    if len(aliases) >= 2:
+                        perm = list(aliases)
+                        rng.shuffle(perm)
+                        parts.append(f"Leading({' '.join(perm)})")
+                        jtype = rng.choice(["HashJoin", "MergeJoin", "NestLoop", "NoNestLoop"])
+                        pair = rng.sample(aliases, 2)
+                        parts.append(f"{jtype}({pair[0]} {pair[1]})")
+                    if aliases and rng.random() < 0.5:
+                        stype = rng.choice(["SeqScan", "IndexScan", "BitmapScan", "NoSeqScan"])
+                        parts.append(f"{stype}({rng.choice(aliases)})")
+                    hint_str = f"/*+ {' '.join(parts)} */"
+                    cap_ms = int(min(timeout_s * 1000, max(15_000, best_ms * 2.5))) if not base_to else timeout_s * 1000
+                    try:
+                        await explain_with_hints(pool, sql, hint_str, analyze=True, timeout_ms=cap_ms)
+                        res = await explain_with_hints(pool, sql, hint_str, analyze=True, timeout_ms=cap_ms)
+                        hr = res["hint_report"]
+                        valid = bool(hr.get("used")) and not hr.get("errors")
+                        lat = res["execution_time_ms"]
+                        to = False
+                        if valid and lat is not None and lat < best_ms:
+                            best_ms = lat
+                    except Exception as exc:
+                        valid = False
+                        to = "timeout" in str(exc).lower()
+                        lat = float(cap_ms) if to else None
+                    fh.write(json.dumps({
+                        "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "benchmark": benchmark, "query_id": qid, "method_id": "random_hints", "round_index": r,
+                        "proposed_action": hint_str, "action_valid": valid, "execution_latency_ms": lat, "timed_out": to,
+                    }) + "\n")
+                    fh.flush()
+                print(f"  [{qid:6s}] {base_ms:8.1f} -> {best_ms:8.1f} ms ({base_ms/max(best_ms,0.01):5.2f}x)")
+    finally:
+        await pool.close()
+
+
+async def run_dta(benchmark: str, db: str, eval_db: str, password: str, timeout_s: int, out_path: Path, subset: list[str] | None, resume: bool) -> None:
+    done = set()
+    if resume and out_path.exists():
+        done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    pool = DbConnPool(pg_url(db, password))
+    eval_pool = DbConnPool(pg_url(eval_db, password))
+    await pool.pool_connect()
+    await eval_pool.pool_connect()
+    await cleanup_orphan_eval_indexes(eval_pool)
+    driver = SqlDriver(conn=pool)
+    commit = git_commit()
+    run_id = out_path.parent.name
+    queries = load_queries(benchmark, subset)
+    print(f"=== {run_id} ({len(queries)}q, Greedy DTA -> {eval_db}) ===")
+    try:
+        with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+            for qid, sql in queries:
+                if qid in done:
+                    continue
+                with psycopg.connect(pg_url(db, password)) as c0:
+                    with c0.cursor() as cur0:
+                        base_ms, base_cost, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
+                base_ms = base_ms or float(timeout_s * 1000)
+                dta = DatabaseTuningAdvisor(driver, max_index_size_mb=10_000, min_time_improvement=0.05)
+                try:
+                    session = await dta.analyze_queries([sql])
+                    recs = [
+                        {"table": rec.table, "columns": list(rec.columns), "using": getattr(rec, "using", "btree") or "btree"}
+                        for rec in (session.recommendations or [])[:3]
+                    ]
+                except Exception:
+                    recs = []
+                best_ms = base_ms
+                best_to = base_to
+                if recs:
+                    try:
+                        ev = await evaluate_real_indexes(eval_pool, sql, recs, warmup_runs=1, timed_runs=1, timeout_ms=timeout_s * 1000)
+                        if ev["median_execution_ms"] < best_ms:
+                            best_ms = ev["median_execution_ms"]
+                            best_to = False
+                    except Exception:
+                        pass
+                fh.write(json.dumps({
+                    "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "benchmark": benchmark, "query_id": qid, "method_id": "dta", "round_index": 0,
+                    "proposed_action": recs, "action_valid": True, "default_latency_ms": base_ms,
+                    "execution_latency_ms": best_ms, "timed_out": best_to,
+                }) + "\n")
+                fh.flush()
+                print(f"  [{qid:6s}] {base_ms:8.1f} -> {best_ms:8.1f} ms ({base_ms/max(best_ms,0.01):5.2f}x) | idxs={len(recs)}")
+    finally:
+        await pool.close()
+        await eval_pool.close()
+
+
+def _rule_rewrite_candidates(sql: str) -> list[tuple[str, str]]:
+    """Deterministic classic SQL rewrite rules: (rule_name, candidate_sql)."""
+    cands: list[tuple[str, str]] = []
+    # Rule 1: Convert IN ('a', 'b', ...) lists to = ANY(ARRAY[...]) (often enables better Bitmap/Index plans)
+    r1 = re.sub(r"\bIN\s*\(([^()]*'[^()]*)\)", r"= ANY(ARRAY[\1])", sql, flags=re.IGNORECASE)
+    if r1 != sql:
+        cands.append(("in_to_any_array", r1))
+    # Rule 2: Convert CTE `WITH x AS (` -> `WITH x AS MATERIALIZED (` and `NOT MATERIALIZED`
+    if re.search(r"\bWITH\b", sql, flags=re.IGNORECASE):
+        r2a = re.sub(r"\bAS\s*\(", "AS MATERIALIZED (", sql, count=1, flags=re.IGNORECASE)
+        r2b = re.sub(r"\bAS\s*\(", "AS NOT MATERIALIZED (", sql, count=1, flags=re.IGNORECASE)
+        if r2a != sql:
+            cands.append(("cte_materialized", r2a))
+        if r2b != sql:
+            cands.append(("cte_not_materialized", r2b))
+    # Rule 3: Simple subquery decorrelation hint via OFFSET 0 barrier removal or explicit CROSS/INNER normalization
+    if re.search(r"\bOR\b", sql, flags=re.IGNORECASE) and not re.search(r"\bUNION\b", sql, flags=re.IGNORECASE):
+        # Convert `col = 'a' OR col = 'b'` -> `col IN ('a', 'b')`
+        r3 = re.sub(
+            r"([a-zA-Z0-9_.]+)\s*=\s*('[^']*')\s+OR\s+\1\s*=\s*('[^']*')",
+            r"\1 IN (\2, \3)",
+            sql,
+            flags=re.IGNORECASE,
+        )
+        if r3 != sql:
+            cands.append(("or_to_in", r3))
+    return cands
+
+
+async def run_rule_rewriter(benchmark: str, db: str, password: str, timeout_s: int, out_path: Path, subset: list[str] | None, resume: bool) -> None:
+    gt_path = GT_DIR / f"{benchmark}.json"
+    gt = json.loads(gt_path.read_text(encoding="utf-8")) if gt_path.exists() else {}
+    done = set()
+    if resume and out_path.exists():
+        done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    pool = DbConnPool(pg_url(db, password))
+    await pool.pool_connect()
+    commit = git_commit()
+    run_id = out_path.parent.name
+    queries = load_queries(benchmark, subset)
+    print(f"=== {run_id} ({len(queries)}q, Deterministic Rule-Based Rewriter) ===")
+    try:
+        with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
+            for qid, sql in queries:
+                if qid in done:
+                    continue
+                with psycopg.connect(pg_url(db, password)) as c0:
+                    with c0.cursor() as cur0:
+                        base_ms, _, base_to = timed_explain(cur0, sql, timeout_s * 1000, warmup=1, runs=1)
+                base_ms = base_ms or float(timeout_s * 1000)
+                best_ms = base_ms
+                best_rule: str | None = None
+                gt_e = gt.get(qid)
+                if gt_e and gt_e.get("rows") is not None:
+                    for rname, csql in _rule_rewrite_candidates(sql):
+                        cap_ms = int(min(timeout_s * 1000, max(15_000, best_ms * 2.5))) if not base_to else timeout_s * 1000
+                        try:
+                            ev = await evaluate_sql_rewrite(pool, csql, expected_rows=gt_e["rows"], check_order=bool(gt_e.get("check_order")), timeout_ms=cap_ms)
+                            if ev["equivalent"] and ev["median_execution_ms"] is not None and ev["median_execution_ms"] < best_ms * 0.98:
+                                best_ms = ev["median_execution_ms"]
+                                best_rule = rname
+                        except Exception:
+                            continue
+                fh.write(json.dumps({
+                    "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                    "benchmark": benchmark, "query_id": qid, "method_id": "rule_rewriter", "round_index": 0,
+                    "proposed_action": best_rule, "action_valid": True, "default_latency_ms": base_ms,
+                    "execution_latency_ms": best_ms, "timed_out": best_ms >= timeout_s * 1000,
+                }) + "\n")
+                fh.flush()
+                print(f"  [{qid:6s}] {base_ms:8.1f} -> {best_ms:8.1f} ms ({base_ms/max(best_ms,0.01):5.2f}x) | rule={best_rule}")
+    finally:
+        await pool.close()
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    load_dotenv(ROOT / ".env")
+    password = os.environ.get("POSTGRES_PASSWORD", "postgres")
+    ap = argparse.ArgumentParser(description="Non-LLM Baselines Runner")
+    ap.add_argument("--baseline", required=True, choices=["pg_default", "pg_dp", "bao_oracle", "random_hints", "dta", "rule_rewriter"])
+    ap.add_argument("--benchmark", required=True, choices=["job", "tpch", "stats_ceb"])
+    ap.add_argument("--fixed-rounds", type=int, default=20)
+    ap.add_argument("--skip-fast-ms", type=float, default=50.0)
+    ap.add_argument("--timeout-s", type=int, default=180)
+    ap.add_argument("--queries", nargs="*", default=None)
+    ap.add_argument("--run-id", default=None)
+    ap.add_argument("--resume", action="store_true")
+    args = ap.parse_args()
+
+    db_map = {"job": "imdb", "tpch": "tpch", "stats_ceb": "stats_ceb"}
+    eval_map = {"tpch": "tpch_eval", "stats_ceb": "stats_ceb_eval"}
+    db = db_map[args.benchmark]
+    run_id = args.run_id or f"{args.baseline}_{args.benchmark}"
+    out_dir = OUT_ROOT / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "queries.jsonl"
+
+    if args.baseline in ("pg_default", "pg_dp"):
+        run_pg_baseline(args.benchmark, db, password, args.baseline, args.timeout_s, out_path, args.queries, args.resume)
+    elif args.baseline == "bao_oracle":
+        run_bao_oracle(args.benchmark, db, password, args.timeout_s, out_path, args.queries, args.resume)
+    elif args.baseline == "random_hints":
+        asyncio.run(run_random_hints(args.benchmark, db, password, args.fixed_rounds, args.timeout_s, args.skip_fast_ms, out_path, args.queries, args.resume))
+    elif args.baseline == "dta":
+        asyncio.run(run_dta(args.benchmark, db, eval_map[args.benchmark], password, args.timeout_s, out_path, args.queries, args.resume))
+    elif args.baseline == "rule_rewriter":
+        asyncio.run(run_rule_rewriter(args.benchmark, db, password, args.timeout_s, out_path, args.queries, args.resume))
+
+
+if __name__ == "__main__":
+    main()

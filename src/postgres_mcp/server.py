@@ -20,7 +20,9 @@ from pydantic import validate_call
 
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
 
+from .advisory import cleanup_orphan_eval_indexes as _cleanup_orphan_eval_indexes
 from .advisory import evaluate_real_indexes as _evaluate_real_indexes
+from .advisory import evaluate_sql_rewrite as _evaluate_sql_rewrite
 from .advisory import explain_with_hints as _explain_with_hints
 from .advisory import get_table_stats as _get_table_stats
 from .artifacts import ErrorResult
@@ -444,8 +446,12 @@ async def explain_with_hints(
         description="Statement timeout in seconds (default: 180).",
         default=180,
     ),
+    hypothetical_indexes: list[dict[str, Any]] = Field(
+        description="Optional HypoPG indexes to simulate alongside hints (only valid when analyze=False).",
+        default=[],
+    ),
 ) -> ResponseType:
-    """Apply pg_hint_plan hints to a query and return plan + exact hint usage diagnostics."""
+    """Apply pg_hint_plan hints (and optional HypoPG indexes) to a query and return plan + exact hint usage diagnostics."""
     try:
         result = await _explain_with_hints(
             pool=db_connection,
@@ -453,6 +459,7 @@ async def explain_with_hints(
             hints=hints,
             analyze=analyze,
             timeout_ms=max(1, timeout_seconds) * 1000,
+            hypothetical_indexes=hypothetical_indexes or None,
         )
         return format_text_response(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as e:
@@ -510,8 +517,12 @@ async def evaluate_real_indexes(
     warmup_runs: int = Field(description="Warm-up EXPLAIN ANALYZE runs before timing", default=1),
     timed_runs: int = Field(description="Timed EXPLAIN ANALYZE runs (median reported)", default=1),
     timeout_seconds: int = Field(description="Statement timeout in seconds", default=180),
+    hints: str | None = Field(
+        description="Optional pg_hint_plan hint block to apply alongside the materialized index(es) (Phase C: Hints + Indexes).",
+        default=None,
+    ),
 ) -> ResponseType:
-    """Materialize candidate indexes on the isolated *_eval clone DB, benchmark actual latency, and clean up."""
+    """Materialize candidate indexes on the isolated *_eval clone DB, optionally apply hints, benchmark latency, and clean up."""
     try:
         if not eval_db_connection.connection_url:
             return format_error_response(
@@ -524,10 +535,68 @@ async def evaluate_real_indexes(
             warmup_runs=warmup_runs,
             timed_runs=timed_runs,
             timeout_ms=max(1, timeout_seconds) * 1000,
+            hints=hints,
         )
         return format_text_response(json.dumps(result, ensure_ascii=False, indent=2))
     except Exception as e:
         logger.error(f"Error in evaluate_real_indexes: {e}")
+        return format_error_response(str(e))
+
+
+@mcp.tool(
+    description=(
+        "Validate a read-only SQL rewrite via pglast AST check, verify exact empirical result-set equivalence against the "
+        "original query (or pre-cached expected_rows), and benchmark EXPLAIN ANALYZE latency if equivalent."
+    ),
+    annotations=ToolAnnotations(
+        title="Evaluate Equivalence-Verified SQL Rewrite",
+        readOnlyHint=True,
+    ),
+)
+async def evaluate_sql_rewrite(
+    rewritten_sql: str = Field(description="Candidate rewritten SELECT / WITH SQL query"),
+    original_sql: str | None = Field(description="Original SQL query (used if expected_rows is not provided)", default=None),
+    expected_rows_json: str | None = Field(description="Optional JSON-encoded cached expected result rows", default=None),
+    check_order: bool = Field(description="Whether row order must match exactly (e.g. top-level ORDER BY + LIMIT)", default=False),
+    warmup_runs: int = Field(description="Warm-up EXPLAIN ANALYZE runs before timing", default=1),
+    timed_runs: int = Field(description="Timed EXPLAIN ANALYZE runs (median reported)", default=1),
+    timeout_seconds: int = Field(description="Statement timeout in seconds", default=180),
+) -> ResponseType:
+    """Verify read-only SQL rewrite equivalence and measure execution latency."""
+    try:
+        expected_rows = json.loads(expected_rows_json) if expected_rows_json else None
+        result = await _evaluate_sql_rewrite(
+            pool=db_connection,
+            rewritten_sql=rewritten_sql,
+            original_sql=original_sql,
+            expected_rows=expected_rows,
+            check_order=check_order,
+            warmup_runs=warmup_runs,
+            timed_runs=timed_runs,
+            timeout_ms=max(1, timeout_seconds) * 1000,
+        )
+        return format_text_response(json.dumps(result, ensure_ascii=False, indent=2))
+    except Exception as e:
+        logger.error(f"Error in evaluate_sql_rewrite: {e}")
+        return format_error_response(str(e))
+
+
+@mcp.tool(
+    description="Drop any leftover tmp_adv_idx_* temporary indexes on the isolated *_eval clone database (crash recovery).",
+    annotations=ToolAnnotations(
+        title="Cleanup Orphan Eval Indexes",
+        readOnlyHint=False,
+    ),
+)
+async def cleanup_orphan_eval_indexes() -> ResponseType:
+    """Drop leftover temporary advisor indexes on *_eval."""
+    try:
+        if not eval_db_connection.connection_url:
+            return format_error_response("EVAL_DATABASE_URI is not configured.")
+        dropped = await _cleanup_orphan_eval_indexes(eval_db_connection)
+        return format_text_response(json.dumps({"dropped_indexes": dropped}, indent=2))
+    except Exception as e:
+        logger.error(f"Error in cleanup_orphan_eval_indexes: {e}")
         return format_error_response(str(e))
 
 

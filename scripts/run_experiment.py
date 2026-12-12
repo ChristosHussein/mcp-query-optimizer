@@ -1,0 +1,807 @@
+"""Unified, round-level resumable MCP Query Optimization Runner (Phases A/B/C/D).
+
+Phases:
+  A (hints)         : pg_hint_plan join order / method / scan steering
+  B (indexes)       : 2-phase HypoPG (>=5% cost drop) -> real B-tree/expression/partial indexes on *_eval
+  C (hints_indexes) : Joint HypoPG+hints exploration -> real indexes + pg_hint_plan on *_eval
+  D (rewrites)      : Equivalence-verified read-only SQL rewrites (pglast AST + exact multiset result check)
+
+Designed for local GPU inference (Ollama / llama.cpp OpenAI-compatible API) or any OpenAI-compatible endpoint,
+with crash-safe round-level --resume, automatic orphan temp-index cleanup, compact cached pg_stats, and 0% regressions.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime
+from datetime import timezone
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from mcp import ClientSession
+from mcp import StdioServerParameters
+from mcp.client.stdio import stdio_client
+from openai import AsyncOpenAI
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCHMARKS = ROOT / "benchmarks"
+GT_DIR = ROOT / "results" / "cache" / "ground_truth"
+OUT_ROOT = ROOT / "results" / "experiments"
+
+PHASE_PROMPTS: dict[str, str] = {
+    "A": """You are an expert PostgreSQL 16 query optimization advisor using pg_hint_plan.
+Goal: reduce query execution latency by fixing bad join orders, join algorithms (e.g., NestedLoop on underestimated intermediates), or scan types.
+
+Rules:
+1. Inspect EXPLAIN ANALYZE carefully — focus on [EST_ERR: ... UNDER/OVER] markers and high-loop Nested Loops.
+2. ALWAYS use table ALIASES (shown as 'on table AS alias'), NEVER base table names when an alias exists.
+3. Valid directives: SeqScan(a), IndexScan(a), IndexOnlyScan(a), BitmapScan(a), NoSeqScan(a), NoIndexScan(a), HashJoin(a b ...), MergeJoin(a b ...), NestLoop(a b ...), NoNestLoop(a b ...), Leading(a b c) or strictly binary nested Leading(((a b) c)).
+4. In Round 1, call get_table_stats first to inspect table sizes, existing indexes, n_distinct, and correlation; you may also call explain_with_hints(analyze=False) (at most 2 tool calls per round). Never use analyze=True.
+5. NEVER repeat a hint set already tried in Previous Rounds History.
+6. End your turn with ONLY a valid JSON object inside ```json ... ```:
+   {"action_type": "hints", "hints": "/*+ ... */", "rationale": "1-2 sentence diagnosis"}""",
+
+    "B": """You are an expert PostgreSQL 16 index advisor using HypoPG.
+Goal: propose high-impact B-tree (single, composite, immutable expression, or partial WHERE) indexes to speed up analytical queries.
+
+Rules:
+1. Inspect EXPLAIN ANALYZE for expensive Seq Scans, large Hash/Merge Joins, or Sorts on unindexed filter/join columns.
+2. In Round 1, call get_table_stats first to inspect existing indexes and column stats; test candidate indexes with explain_query(analyze=False, hypothetical_indexes=[...]) (at most 2 tool calls per round) to verify PostgreSQL uses them and lowers Total Cost.
+3. Prefer plain columns first; immutable expressions (e.g. substring(c_phone FROM 1 FOR 2)) and optional "where" predicates are AST-supported when needed. Propose at most 3 indexes per round.
+4. NEVER repeat an index set already tried in Previous Rounds History.
+5. End your turn with ONLY a valid JSON object inside ```json ... ```:
+   {"action_type": "indexes", "indexes": [{"table": "lineitem", "columns": ["l_partkey", "l_quantity"], "using": "btree"}], "rationale": "1-2 sentence diagnosis"}""",
+
+    "C": """You are an expert PostgreSQL 16 query optimization advisor combining BOTH indexes (HypoPG) AND pg_hint_plan hints.
+Goal: discover physical indexes AND/OR plan hints that together achieve lower latency than either lever alone (e.g., creating a selective composite/partial index AND forcing IndexScan/HashJoin/Leading so PostgreSQL actually exploits it with the right join order).
+
+Rules:
+1. Inspect EXPLAIN ANALYZE for both missing-index Seq Scans AND bad join orders / underestimated Nested Loops.
+2. In Round 1, call get_table_stats first; test joint proposals with explain_with_hints(analyze=False, hints="/*+ ... */", hypothetical_indexes=[...]) (at most 2 tool calls per round). Never use analyze=True.
+3. Always use table ALIASES in hints. Propose at most 3 indexes per round; hints may be empty string "" if only indexes are needed, or indexes may be [] if only hints are needed.
+4. NEVER repeat an exact (indexes, hints) combination already tried in Previous Rounds History.
+5. End your turn with ONLY a valid JSON object inside ```json ... ```:
+   {"action_type": "hints_indexes", "indexes": [{"table": "lineitem", "columns": ["l_partkey"], "using": "btree"}], "hints": "/*+ HashJoin(l p) */", "rationale": "1-2 sentence diagnosis"}""",
+
+    "D": """You are an expert PostgreSQL 16 SQL query rewriter.
+Goal: rewrite the SQL query into a 100% semantically equivalent, faster PostgreSQL 16 SELECT/WITH query.
+High-impact algebraic rewrites include:
+- Pushing down selective filters or pre-aggregating COUNT(*)/SUM/MIN/MAX in CTEs before many-to-many joins (e.g. multiplying per-key counts on pure COUNT(*) multi-table star/chain joins!).
+- Decorrelating correlated subqueries (IN / EXISTS / scalar aggregates) into JOINs or lateral/GROUP BY CTEs.
+- Splitting OR predicates into UNION ALL (when disjoint) or materializing selective sub-expressions (WITH cte AS MATERIALIZED (...)) to force better join cardinality estimation.
+
+Rules:
+1. The rewritten SQL MUST return the EXACT same result set (same rows, columns, NULLs, and values). Any mismatch is automatically rejected and reported back to you.
+2. Pure read-only SELECT or WITH ... SELECT only. No DDL/DML/temp tables.
+3. In Round 1, call get_table_stats first; test candidate rewrites with explain_query(sql=<your_rewrite>, analyze=False) (at most 2 tool calls per round) to verify syntax and lower estimated cost. Never use analyze=True.
+4. NEVER repeat a rewritten SQL query already tried in Previous Rounds History.
+5. End your turn with ONLY a valid JSON object inside ```json ... ```:
+   {"action_type": "rewrite", "sql": "WITH ... SELECT ...", "rationale": "1-2 sentence explanation of equivalence and speedup"}""",
+}
+
+PHASE_NAMES = {"A": "hints", "B": "indexes", "C": "hints_indexes", "D": "rewrites"}
+PHASE_TOOLS = {
+    "A": {"get_table_stats", "explain_with_hints"},
+    "B": {"get_table_stats", "explain_query"},
+    "C": {"get_table_stats", "explain_with_hints", "explain_query"},
+    "D": {"get_table_stats", "explain_query"},
+}
+
+
+def git_commit() -> str:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    except Exception:
+        return "unknown"
+
+
+def parse_execution_time_ms(text: str) -> float | None:
+    m = re.search(r"Execution Time:\s*([0-9.]+)\s*ms", text)
+    return float(m.group(1)) if m else None
+
+
+def parse_root_cost(text: str) -> float | None:
+    m = re.search(r"\(Cost:\s*[0-9.]+\.\.([0-9.]+)\)", text)
+    return float(m.group(1)) if m else None
+
+
+def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
+    if not isinstance(parsed, dict):
+        return None
+    if phase == "A" and isinstance(parsed.get("hints"), str):
+        parsed.setdefault("action_type", "hints")
+        return parsed
+    if phase == "B" and isinstance(parsed.get("indexes"), list):
+        parsed.setdefault("action_type", "indexes")
+        return parsed
+    if phase == "C" and (isinstance(parsed.get("indexes"), list) or isinstance(parsed.get("hints"), str)):
+        parsed.setdefault("action_type", "hints_indexes")
+        parsed.setdefault("indexes", [])
+        parsed.setdefault("hints", "")
+        return parsed
+    if phase == "D" and isinstance(parsed.get("sql"), str):
+        parsed.setdefault("action_type", "rewrite")
+        return parsed
+    return None
+
+
+def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None:
+    if not text:
+        return None
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    for raw in reversed(fenced):
+        try:
+            norm = _normalize_proposal(json.loads(raw), phase)
+            if norm is not None:
+                return norm
+        except json.JSONDecodeError:
+            continue
+    dec = json.JSONDecoder()
+    for m in reversed(list(re.finditer(r"\{", text))):
+        try:
+            parsed, _ = dec.raw_decode(text, m.start())
+            norm = _normalize_proposal(parsed, phase)
+            if norm is not None:
+                return norm
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def canonical_action_key(phase: str, proposal: dict[str, Any]) -> str | None:
+    if phase == "A":
+        h = str(proposal.get("hints", "")).strip()
+        return h or None
+    if phase == "B":
+        idxs = proposal.get("indexes") or []
+        if not idxs:
+            return None
+        return json.dumps(idxs, sort_keys=True)
+    if phase == "C":
+        idxs = proposal.get("indexes") or []
+        h = str(proposal.get("hints") or "").strip()
+        if not idxs and not h:
+            return None
+        return json.dumps({"indexes": idxs, "hints": h}, sort_keys=True)
+    if phase == "D":
+        s = re.sub(r"\s+", " ", str(proposal.get("sql", "")).strip().rstrip(";"))
+        return s or None
+    return None
+
+
+def _compact_table_stats(raw_json: str, sql_idents: set[str]) -> str:
+    try:
+        data = json.loads(raw_json)
+        if not isinstance(data, dict) or not isinstance(data.get("tables"), dict):
+            return raw_json[:5000]
+        for tinfo in data["tables"].values():
+            cols = tinfo.get("columns")
+            if isinstance(cols, list) and sql_idents:
+                kept = [c for c in cols if str(c.get("column", "")).lower() in sql_idents]
+                tinfo["columns"] = kept if kept else cols[:8]
+        return json.dumps(data, ensure_ascii=False)
+    except Exception:
+        return raw_json[:5000]
+
+
+def mcp_tools_to_openai(mcp_tools: list[Any], allowed: set[str]) -> list[dict[str, Any]]:
+    out = []
+    for t in mcp_tools:
+        if t.name in allowed:
+            out.append({
+                "type": "function",
+                "function": {
+                    "name": t.name,
+                    "description": t.description or "",
+                    "parameters": t.inputSchema or {"type": "object", "properties": {}},
+                },
+            })
+    return out
+
+
+async def call_mcp(session: ClientSession, db_lock: asyncio.Lock, name: str, arguments: dict[str, Any], serialize: bool) -> str:
+    if serialize:
+        async with db_lock:
+            res = await session.call_tool(name, arguments=arguments)
+    else:
+        res = await session.call_tool(name, arguments=arguments)
+    parts = [getattr(c, "text", str(c)) for c in res.content]
+    return "\n".join(parts)
+
+
+async def call_llm_with_retry(client: AsyncOpenAI, req: dict[str, Any], max_retries: int = 5) -> Any:
+    delay = 2.0
+    for attempt in range(max_retries + 1):
+        try:
+            return await client.chat.completions.create(**req)
+        except Exception as exc:
+            if attempt >= max_retries:
+                raise
+            await asyncio.sleep(min(delay, 30.0))
+            delay *= 2.0
+    raise RuntimeError("Unreachable")
+
+
+async def evaluate_proposal(
+    session: ClientSession,
+    db_lock: asyncio.Lock,
+    phase: str,
+    sql: str,
+    base_cost: float | None,
+    proposal: dict[str, Any] | None,
+    eval_timeout_s: int,
+    action_cache: dict[str, dict[str, Any]],
+    gt_entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not proposal:
+        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "Failed to parse JSON proposal."}
+
+    key = canonical_action_key(phase, proposal)
+    if not key:
+        return {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "Empty proposal."}
+
+    if key in action_cache:
+        cached = dict(action_cache[key])
+        cached["feedback"] = f"[CACHED] {cached.get('feedback', '')}".strip()
+        return cached
+
+    # -------- PHASE A: Hints --------
+    if phase == "A":
+        hints = str(proposal["hints"]).strip()
+        # 1 warm-up + 1 timed EXPLAIN ANALYZE
+        raw_w = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": True, "timeout_seconds": eval_timeout_s}, serialize=True)
+        if "statement timeout" in raw_w.lower():
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
+            action_cache[key] = res
+            return res
+        raw = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": True, "timeout_seconds": eval_timeout_s}, serialize=True)
+        if "statement timeout" in raw.lower():
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Hint plan timed out ({eval_timeout_s}s cap)."}
+            action_cache[key] = res
+            return res
+        try:
+            data = json.loads(raw)
+        except Exception:
+            res = {"proposed_action": hints, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": raw[:300]}
+            action_cache[key] = res
+            return res
+        hr = data.get("hint_report", {})
+        valid = bool(hr.get("used")) and not hr.get("errors")
+        res = {
+            "proposed_action": data.get("hints", hints),
+            "action_valid": valid,
+            "estimated_cost": data.get("total_cost"),
+            "execution_latency_ms": data.get("execution_time_ms"),
+            "timed_out": False,
+            "feedback": f"used={hr.get('used')} not_used={hr.get('not_used')} warnings={hr.get('warnings')}",
+            "plan_text": data.get("plan_text"),
+        }
+        action_cache[key] = res
+        return res
+
+    # -------- PHASE B: Indexes --------
+    if phase == "B":
+        indexes = proposal.get("indexes", [])[:3]
+        raw_p1 = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False, "hypothetical_indexes": indexes}, serialize=False)
+        p1_cost = parse_root_cost(raw_p1)
+        if p1_cost is None:
+            res = {"proposed_action": indexes, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": f"HypoPG error: {raw_p1[:250]}"}
+            action_cache[key] = res
+            return res
+        cost_drop = ((base_cost - p1_cost) / base_cost) if (base_cost and base_cost > 0) else 1.0
+        if cost_drop < 0.05:
+            res = {"proposed_action": indexes, "action_valid": True, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Filtered in Phase 1 (HypoPG cost drop {cost_drop*100:.1f}% < 5%)."}
+            action_cache[key] = res
+            return res
+        raw_p2 = await call_mcp(session, db_lock, "evaluate_real_indexes", {"sql": sql, "indexes": indexes, "warmup_runs": 1, "timed_runs": 1, "timeout_seconds": eval_timeout_s}, serialize=True)
+        if "statement timeout" in raw_p2.lower():
+            res = {"proposed_action": indexes, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Phase 2 timed out ({eval_timeout_s}s)."}
+            action_cache[key] = res
+            return res
+        try:
+            data = json.loads(raw_p2)
+            res = {
+                "proposed_action": indexes,
+                "action_valid": True,
+                "estimated_cost": data.get("total_cost", p1_cost),
+                "execution_latency_ms": data.get("median_execution_ms"),
+                "timed_out": False,
+                "feedback": f"Phase 2 real index verified (build_ms={data.get('index_build_times_ms')}, HypoPG drop={cost_drop*100:.1f}%).",
+                "plan_text": data.get("plan_text"),
+            }
+        except Exception:
+            res = {"proposed_action": indexes, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase 2 error: {raw_p2[:250]}"}
+        action_cache[key] = res
+        return res
+
+    # -------- PHASE C: Joint Hints + Indexes --------
+    if phase == "C":
+        indexes = (proposal.get("indexes") or [])[:3]
+        hints = str(proposal.get("hints") or "").strip()
+        action_obj = {"indexes": indexes, "hints": hints}
+        if not indexes:
+            # Hints-only round inside Phase C -> evaluate directly via Phase A path
+            sub = await evaluate_proposal(session, db_lock, "A", sql, base_cost, {"hints": hints}, eval_timeout_s, {})
+            sub["proposed_action"] = action_obj
+            action_cache[key] = sub
+            return sub
+        if not hints:
+            # Indexes-only round inside Phase C -> evaluate directly via Phase B path
+            sub = await evaluate_proposal(session, db_lock, "B", sql, base_cost, {"indexes": indexes}, eval_timeout_s, {})
+            sub["proposed_action"] = action_obj
+            action_cache[key] = sub
+            return sub
+        # Both indexes AND hints! Phase-1 HypoPG + hints cost check -> Phase-2 real index + hints on *_eval
+        raw_p1 = await call_mcp(session, db_lock, "explain_with_hints", {"sql": sql, "hints": hints, "analyze": False, "hypothetical_indexes": indexes, "timeout_seconds": eval_timeout_s}, serialize=False)
+        try:
+            d1 = json.loads(raw_p1)
+            p1_cost = d1.get("total_cost")
+        except Exception:
+            res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase-1 HypoPG+hints error: {raw_p1[:250]}"}
+            action_cache[key] = res
+            return res
+        # Still materialize even if cost_drop < 5% ONLY when hints explicitly force a plan PostgreSQL over-estimates (allow >= -20% cost so hints can override bad PG cost estimates, OR require HypoPG index used in plan_text!)
+        plan1 = str(d1.get("plan_text", ""))
+        uses_hypo = "<hypo" in plan1.lower() or "hypo_tmp_" in plan1.lower() or "index" in plan1.lower()
+        cost_drop = ((base_cost - p1_cost) / base_cost) if (base_cost and p1_cost and base_cost > 0) else 0.0
+        if cost_drop < 0.05 and not uses_hypo:
+            res = {"proposed_action": action_obj, "action_valid": True, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Filtered in Phase 1 (index unused and cost drop {cost_drop*100:.1f}% < 5%)."}
+            action_cache[key] = res
+            return res
+        raw_p2 = await call_mcp(session, db_lock, "evaluate_real_indexes", {"sql": sql, "indexes": indexes, "hints": hints, "warmup_runs": 1, "timed_runs": 1, "timeout_seconds": eval_timeout_s}, serialize=True)
+        if "statement timeout" in raw_p2.lower():
+            res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Phase-2 Hints+Indexes timed out ({eval_timeout_s}s)."}
+            action_cache[key] = res
+            return res
+        try:
+            data = json.loads(raw_p2)
+            hr = data.get("hint_report", {})
+            valid = not hr.get("errors")
+            res = {
+                "proposed_action": action_obj,
+                "action_valid": valid,
+                "estimated_cost": data.get("total_cost", p1_cost),
+                "execution_latency_ms": data.get("median_execution_ms"),
+                "timed_out": False,
+                "feedback": f"Phase-2 Hints+Indexes verified (build_ms={data.get('index_build_times_ms')}, hints_used={hr.get('used')}, warnings={hr.get('warnings')}).",
+                "plan_text": data.get("plan_text"),
+            }
+        except Exception:
+            res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase-2 error: {raw_p2[:250]}"}
+        action_cache[key] = res
+        return res
+
+    # -------- PHASE D: Equivalence-Verified SQL Rewrites --------
+    rewritten_sql = str(proposal["sql"]).strip()
+    if gt_entry is None or gt_entry.get("rows") is None:
+        return {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": "No ground-truth result set cached for this query; cannot verify equivalence."}
+
+    args_mcp = {
+        "rewritten_sql": rewritten_sql,
+        "expected_rows_json": json.dumps(gt_entry["rows"]),
+        "check_order": bool(gt_entry.get("check_order", False)),
+        "warmup_runs": 1,
+        "timed_runs": 1,
+        "timeout_seconds": eval_timeout_s,
+    }
+    raw = await call_mcp(session, db_lock, "evaluate_sql_rewrite", args_mcp, serialize=True)
+    if "statement timeout" in raw.lower():
+        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": float(eval_timeout_s * 1000), "timed_out": True, "feedback": f"Rewritten query timed out ({eval_timeout_s}s cap)."}
+        action_cache[key] = res
+        return res
+    try:
+        data = json.loads(raw)
+    except Exception:
+        res = {"proposed_action": rewritten_sql, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": f"Rewrite error: {raw[:300]}"}
+        action_cache[key] = res
+        return res
+    eq_ok = bool(data.get("equivalent"))
+    res = {
+        "proposed_action": rewritten_sql,
+        "action_valid": eq_ok,
+        "estimated_cost": data.get("total_cost"),
+        "execution_latency_ms": data.get("median_execution_ms") if eq_ok else None,
+        "timed_out": False,
+        "feedback": f"equiv={eq_ok}: {data.get('equivalence_detail')}",
+        "plan_text": data.get("plan_text"),
+    }
+    action_cache[key] = res
+    return res
+
+
+async def run_query(
+    qid: str,
+    sql: str,
+    existing_rows: list[dict[str, Any]],
+    args: argparse.Namespace,
+    client: AsyncOpenAI,
+    session: ClientSession,
+    openai_tools: list[dict[str, Any]],
+    db_lock: asyncio.Lock,
+    file_lock: asyncio.Lock,
+    out_fh: Any,
+    run_id: str,
+    commit: str,
+    gt_entry: dict[str, Any] | None,
+) -> None:
+    phase = args.phase
+    system_prompt = PHASE_PROMPTS[phase]
+    existing_rows = sorted(existing_rows, key=lambda x: x["round_index"])
+    done_rounds = {r["round_index"] for r in existing_rows}
+
+    # Check if already finished or skipped
+    if existing_rows:
+        r0 = existing_rows[0]
+        if r0["round_index"] == 0 and args.skip_fast_ms > 0 and not r0.get("timed_out") and r0.get("execution_latency_ms") is not None and float(r0["execution_latency_ms"]) <= args.skip_fast_ms:
+            return
+        if args.fixed_rounds in done_rounds:
+            return
+
+    # Round 0 baseline (either resume from logged R0 or measure fresh)
+    if 0 in done_rounds:
+        r0 = existing_rows[0]
+        base_ms = float(r0["execution_latency_ms"])
+        base_cost = r0.get("estimated_cost")
+        base_timed_out = bool(r0.get("timed_out"))
+        # Re-fetch estimated plan text cleanly (cheap ~1ms EXPLAIN without ANALYZE) for LLM context on mid-query resume
+        base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
+    else:
+        raw_w = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
+        if "statement timeout" in raw_w.lower() or "canceling statement" in raw_w.lower():
+            base_timed_out = True
+            base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
+            base_ms = float(args.timeout_s * 1000)
+        else:
+            base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
+            parsed = parse_execution_time_ms(base_plan)
+            if parsed is None:
+                base_timed_out = True
+                base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
+                base_ms = float(args.timeout_s * 1000)
+            else:
+                base_timed_out = False
+                base_ms = parsed
+        base_cost = parse_root_cost(base_plan)
+        r0 = {
+            "run_id": run_id,
+            "git_commit": commit,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "benchmark": args.benchmark,
+            "phase": phase,
+            "phase_name": PHASE_NAMES[phase],
+            "query_id": qid,
+            "model": args.model,
+            "round_index": 0,
+            "proposed_action": None,
+            "action_valid": True,
+            "estimated_cost": base_cost,
+            "execution_latency_ms": base_ms,
+            "timed_out": base_timed_out,
+            "feedback": "baseline",
+            "rationale": None,
+            "tools_called": [],
+            "llm_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "thought_tokens": 0,
+            "llm_wall_time_ms": 0.0,
+        }
+        async with file_lock:
+            out_fh.write(json.dumps(r0) + "\n")
+            out_fh.flush()
+
+        if args.skip_fast_ms > 0 and not base_timed_out and base_ms <= args.skip_fast_ms:
+            print(f"  [SKIP<={args.skip_fast_ms:.0f}ms] {qid:6s} | base={base_ms:8.1f} ms")
+            return
+
+    # Reconstruct state from any already-completed rounds (round-level resume!)
+    best_ms = base_ms
+    best_action: Any = None
+    history: list[str] = []
+    action_cache: dict[str, dict[str, Any]] = {}
+    stats_cache: dict[str, str] = {}
+    sql_idents = {m.lower() for m in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]*", sql)}
+    cum_calls = cum_in = cum_out = cum_th = 0
+    cum_wall = 0.0
+    last_plan: str | None = None
+
+    for prev in existing_rows:
+        ri = prev["round_index"]
+        if ri == 0:
+            continue
+        p_lat = prev.get("execution_latency_ms")
+        if prev.get("action_valid") and not prev.get("timed_out") and p_lat is not None and float(p_lat) < best_ms * 0.98:
+            best_ms = float(p_lat)
+            best_action = prev.get("proposed_action")
+        history.append(
+            f"- Round {ri}: action={json.dumps(prev.get('proposed_action'))} | valid={prev.get('action_valid')} | "
+            f"latency_ms={p_lat} | feedback={prev.get('feedback')}"
+        )
+        cum_calls = int(prev.get("llm_calls") or cum_calls)
+        cum_in = int(prev.get("prompt_tokens") or cum_in)
+        cum_out = int(prev.get("completion_tokens") or cum_out)
+        cum_th = int(prev.get("thought_tokens") or cum_th)
+        cum_wall = float(prev.get("llm_wall_time_ms") or cum_wall)
+
+    start_round = max(done_rounds) + 1 if done_rounds else 1
+    if start_round > 1:
+        print(f"  [RESUME] {qid:6s} from Round {start_round}/{args.fixed_rounds} (best={best_ms:.1f} ms)")
+
+    for r in range(start_round, args.fixed_rounds + 1):
+        hist_block = "\n".join(history[-12:]) if history else "(none yet — Round 1)"
+        last_block = f"\n### Last Evaluated Plan\n```\n{last_plan[:3500]}\n```\n" if last_plan else ""
+        prompt = (
+            f"### Round {r}/{args.fixed_rounds} (Phase {phase}: {PHASE_NAMES[phase]})\n"
+            f"Baseline latency: {base_ms:.2f} ms | Best latency so far: {best_ms:.2f} ms | Best action: {best_action}\n\n"
+            f"### Original SQL Query\n```sql\n{sql.strip()}\n```\n\n"
+            f"### Baseline EXPLAIN\n```\n{base_plan[:4500]}\n```\n"
+            f"{last_block}\n"
+            f"### Previous Rounds History\n{hist_block}\n\n"
+            "Propose a NEW optimization (not yet tried above) as a ```json ... ``` block."
+        )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+        tool_calls_used = 0
+        tools_called: list[str] = []
+        final_text: str | None = None
+        api_err: str | None = None
+
+        try:
+            while True:
+                tools_allowed = tool_calls_used < 2
+                req: dict[str, Any] = {
+                    "model": args.model,
+                    "messages": messages,
+                    "temperature": args.temperature,
+                }
+                if args.num_ctx > 0:
+                    req["extra_body"] = {"options": {"num_ctx": args.num_ctx}}
+                if tools_allowed and openai_tools:
+                    req["tools"] = openai_tools
+                    req["tool_choice"] = "auto"
+
+                t0 = time.perf_counter()
+                resp = await call_llm_with_retry(client, req)
+                cum_wall += (time.perf_counter() - t0) * 1000.0
+                cum_calls += 1
+                if resp.usage:
+                    cum_in += int(resp.usage.prompt_tokens or 0)
+                    cum_out += int(resp.usage.completion_tokens or 0)
+                    det = getattr(resp.usage, "completion_tokens_details", None)
+                    if det and getattr(det, "reasoning_tokens", None):
+                        cum_th += int(det.reasoning_tokens)
+
+                msg = resp.choices[0].message
+                if not msg.tool_calls or not tools_allowed:
+                    final_text = msg.content or getattr(msg, "reasoning_content", None)
+                    # 1-shot JSON format nudge if model replied in prose without JSON
+                    if extract_json_proposal(final_text, phase) is None and final_text:
+                        messages.append({"role": "assistant", "content": final_text})
+                        messages.append({"role": "user", "content": "Output ONLY the single valid ```json ... ``` proposal object matching the schema."})
+                        req2: dict[str, Any] = {"model": args.model, "messages": messages, "temperature": args.temperature}
+                        if args.num_ctx > 0:
+                            req2["extra_body"] = {"options": {"num_ctx": args.num_ctx}}
+                        t1 = time.perf_counter()
+                        resp2 = await call_llm_with_retry(client, req2)
+                        cum_wall += (time.perf_counter() - t1) * 1000.0
+                        cum_calls += 1
+                        if resp2.usage:
+                            cum_in += int(resp2.usage.prompt_tokens or 0)
+                            cum_out += int(resp2.usage.completion_tokens or 0)
+                        final_text = resp2.choices[0].message.content or final_text
+                    break
+
+                messages.append({
+                    "role": "assistant",
+                    "content": msg.content or "",
+                    "tool_calls": [tc.model_dump(exclude_none=True) for tc in msg.tool_calls],
+                })
+                for tc in msg.tool_calls:
+                    tool_calls_used += 1
+                    if tool_calls_used > 2:
+                        tool_out = "Tool budget reached. Output your final ```json ... ``` proposal now."
+                    else:
+                        tname = tc.function.name
+                        tools_called.append(tname)
+                        try:
+                            t_args = json.loads(tc.function.arguments or "{}")
+                            if tname == "get_table_stats":
+                                tbls = sorted(str(t).strip().lower() for t in (t_args.get("tables") or []) if str(t).strip())
+                                ckey = ",".join(tbls)
+                                if ckey in stats_cache:
+                                    tool_out = stats_cache[ckey]
+                                else:
+                                    raw_st = await call_mcp(session, db_lock, tname, {"tables": tbls}, serialize=False)
+                                    tool_out = _compact_table_stats(raw_st, sql_idents)
+                                    stats_cache[ckey] = tool_out
+                            elif tname in ("explain_query", "explain_with_hints"):
+                                t_args["analyze"] = False
+                                if phase != "D":
+                                    t_args["sql"] = sql  # Enforce canonical query SQL for non-rewrite phases
+                                tool_out = await call_mcp(session, db_lock, tname, t_args, serialize=False)
+                            else:
+                                tool_out = f"Tool '{tname}' is not enabled in Phase {phase}."
+                        except Exception as exc:
+                            tool_out = f"Tool error: {exc}"
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out[:5500]})
+                if tool_calls_used >= 2:
+                    messages.append({"role": "user", "content": "Tool budget exhausted. Output ONLY your final ```json ... ``` proposal now."})
+        except Exception as exc:
+            api_err = f"LLM API error: {exc}"
+
+        # Dynamic timeout cap for fast abort of bad plans/rewrites
+        eval_to = args.timeout_s
+        if phase in ("A", "C", "D") and not base_timed_out:
+            eval_to = min(args.timeout_s, max(15, math.ceil(2.5 * best_ms / 1000.0)))
+
+        if api_err:
+            eval_out = {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": api_err}
+            proposal = None
+        else:
+            proposal = extract_json_proposal(final_text, phase)
+            eval_out = await evaluate_proposal(session, db_lock, phase, sql, base_cost, proposal, eval_to, action_cache, gt_entry)
+
+        if eval_out.get("plan_text"):
+            last_plan = eval_out["plan_text"]
+
+        exec_ms = eval_out["execution_latency_ms"]
+        if eval_out["action_valid"] and not eval_out["timed_out"] and exec_ms is not None and exec_ms < best_ms * 0.98:
+            best_ms = exec_ms
+            best_action = eval_out["proposed_action"]
+
+        rec = {
+            "run_id": run_id,
+            "git_commit": commit,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "benchmark": args.benchmark,
+            "phase": phase,
+            "phase_name": PHASE_NAMES[phase],
+            "query_id": qid,
+            "model": args.model,
+            "round_index": r,
+            "proposed_action": eval_out["proposed_action"],
+            "action_valid": eval_out["action_valid"],
+            "estimated_cost": eval_out["estimated_cost"],
+            "execution_latency_ms": exec_ms,
+            "timed_out": eval_out["timed_out"],
+            "feedback": eval_out["feedback"],
+            "rationale": (proposal or {}).get("rationale"),
+            "tools_called": tools_called,
+            "llm_calls": cum_calls,
+            "prompt_tokens": cum_in,
+            "completion_tokens": cum_out,
+            "thought_tokens": cum_th,
+            "llm_wall_time_ms": round(cum_wall, 2),
+        }
+        async with file_lock:
+            out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            out_fh.flush()
+
+        history.append(
+            f"- Round {r}: action={json.dumps(eval_out['proposed_action'])[:300]} | valid={eval_out['action_valid']} | "
+            f"latency_ms={exec_ms} | feedback={eval_out['feedback'][:200]}"
+        )
+
+    speedup = base_ms / best_ms if best_ms > 0 else 1.0
+    print(f"  [DONE] {qid:6s} | base={base_ms:8.1f} ms -> best={best_ms:8.1f} ms ({speedup:5.2f}x) | calls={cum_calls} tok={cum_in+cum_out:,}")
+
+
+async def async_main(args: argparse.Namespace) -> None:
+    load_dotenv(ROOT / ".env")
+    password = os.environ.get("POSTGRES_PASSWORD", "postgres")
+    host = os.environ.get("PGHOST", "localhost")
+    port = os.environ.get("PGPORT", "5432")
+    user = os.environ.get("PGUSER", "postgres")
+
+    db_map = {"job": "imdb", "tpch": "tpch", "stats_ceb": "stats_ceb"}
+    eval_map = {"tpch": "tpch_eval", "stats_ceb": "stats_ceb_eval"}
+    db_name = db_map[args.benchmark]
+    eval_db = eval_map.get(args.benchmark)
+
+    if args.phase in ("B", "C") and not eval_db:
+        raise ValueError(f"Phase {args.phase} ({PHASE_NAMES[args.phase]}) requires an *_eval clone database; none configured for '{args.benchmark}'.")
+
+    qdir = BENCHMARKS / args.benchmark / "queries"
+    all_queries = [(p.stem, p.read_text(encoding="utf-8")) for p in sorted(qdir.glob("*.sql"))]
+    if args.queries:
+        want = set(args.queries)
+        all_queries = [(q, s) for q, s in all_queries if q in want]
+
+    gt_data: dict[str, Any] = {}
+    if args.phase == "D":
+        gt_path = GT_DIR / f"{args.benchmark}.json"
+        if not gt_path.exists():
+            raise FileNotFoundError(f"Missing ground truth cache: {gt_path}. Run scripts/setup/setup_eval_and_ground_truth.py first.")
+        gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
+
+    model_slug = re.sub(r"[^a-zA-Z0-9]+", "_", args.model).strip("_").lower()
+    run_id = args.run_id or f"{model_slug}_{args.benchmark}_phase{args.phase}_{PHASE_NAMES[args.phase]}_k{args.fixed_rounds}"
+    out_dir = OUT_ROOT / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "queries.jsonl"
+
+    existing_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if args.resume and out_path.exists():
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                existing_by_q[rec["query_id"]].append(rec)
+    elif out_path.exists() and not args.overwrite:
+        raise FileExistsError(f"{out_path} exists. Pass --resume to continue or --overwrite to restart.")
+
+    env = dict(os.environ)
+    env["DATABASE_URI"] = f"postgresql://{user}:{password}@{host}:{port}/{db_name}"
+    if eval_db:
+        env["EVAL_DATABASE_URI"] = f"postgresql://{user}:{password}@{host}:{port}/{eval_db}"
+
+    server_params = StdioServerParameters(command=sys.executable, args=["-m", "postgres_mcp"], env=env)
+    api_key = os.environ.get(args.api_key_env, "ollama")
+    client = AsyncOpenAI(base_url=args.base_url, api_key=api_key, timeout=300.0)
+    commit = git_commit()
+
+    print(f"=== Run {run_id} | benchmark={args.benchmark} ({len(all_queries)}q) | phase={args.phase} ({PHASE_NAMES[args.phase]}) | K={args.fixed_rounds} | model={args.model} ===")
+
+    db_lock = asyncio.Lock()
+    file_lock = asyncio.Lock()
+    sem = asyncio.Semaphore(args.concurrency)
+    mode = "a" if (args.resume and out_path.exists()) else "w"
+
+    async with stdio_client(server_params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            if args.phase in ("B", "C"):
+                cln = await call_mcp(session, db_lock, "cleanup_orphan_eval_indexes", {}, serialize=True)
+                print(f"[STARTUP] Eval clone cleanup: {cln.strip()}")
+            mcp_tools = (await session.list_tools()).tools
+            openai_tools = mcp_tools_to_openai(mcp_tools, PHASE_TOOLS[args.phase])
+
+            with out_path.open(mode, encoding="utf-8") as out_fh:
+                async def _worker(qid: str, sql: str) -> None:
+                    async with sem:
+                        await run_query(
+                            qid, sql, existing_by_q.get(qid, []), args, client, session,
+                            openai_tools, db_lock, file_lock, out_fh, run_id, commit, gt_data.get(qid),
+                        )
+
+                await asyncio.gather(*(_worker(q, s) for q, s in all_queries))
+
+    print(f"=== Finished {run_id} -> {out_path} ===")
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    ap = argparse.ArgumentParser(description="Unified Phase A/B/C/D Resumable MCP Experiment Runner")
+    ap.add_argument("--benchmark", required=True, choices=["job", "tpch", "stats_ceb"])
+    ap.add_argument("--phase", required=True, choices=["A", "B", "C", "D"])
+    ap.add_argument("--model", required=True, help="Model ID (e.g. gemma4:12b, gemma4:26b)")
+    ap.add_argument("--fixed-rounds", type=int, default=20)
+    ap.add_argument("--skip-fast-ms", type=float, default=50.0)
+    ap.add_argument("--timeout-s", type=int, default=180)
+    ap.add_argument("--concurrency", type=int, default=1)
+    ap.add_argument("--temperature", type=float, default=0.2)
+    ap.add_argument("--num-ctx", type=int, default=24576)
+    ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
+    ap.add_argument("--api-key-env", default="OLLAMA_API_KEY")
+    ap.add_argument("--queries", nargs="*", default=None, help="Optional subset of query IDs")
+    ap.add_argument("--run-id", default=None)
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--overwrite", action="store_true")
+    asyncio.run(async_main(ap.parse_args()))
+
+
+if __name__ == "__main__":
+    main()

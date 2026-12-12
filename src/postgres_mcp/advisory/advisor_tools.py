@@ -6,11 +6,24 @@ import re
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import date
+from datetime import datetime
+from decimal import Decimal
+import math
 from typing import Any
 
 import pglast
+from pglast.ast import CopyStmt
+from pglast.ast import CreateStmt
+from pglast.ast import DeleteStmt
+from pglast.ast import DropStmt
 from pglast.ast import IndexStmt
+from pglast.ast import InsertStmt
+from pglast.ast import MergeStmt
+from pglast.ast import SelectStmt
 from pglast.ast import SubLink
+from pglast.ast import TruncateStmt
+from pglast.ast import UpdateStmt
 from pglast.parser import ParseError
 from pglast.visitors import Visitor
 from psycopg.rows import dict_row
@@ -206,12 +219,28 @@ async def explain_with_hints(
     hints: str,
     analyze: bool = False,
     timeout_ms: int = 180_000,
+    hypothetical_indexes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run EXPLAIN or EXPLAIN ANALYZE with pg_hint_plan hints and return plan + exact hint validation report."""
+    """Run EXPLAIN or EXPLAIN ANALYZE with pg_hint_plan hints (and optional HypoPG indexes when analyze=False)."""
     hint_block = normalize_hint_block(hints)
     clean_sql = _strip_leading_hints(sql).rstrip(";")
     if not clean_sql:
         raise ValueError("SQL query must not be empty.")
+    if hypothetical_indexes and analyze:
+        raise ValueError("Cannot use analyze=True together with hypothetical_indexes.")
+
+    hypo_ddls: list[str] = []
+    if hypothetical_indexes:
+        for i, idx in enumerate(hypothetical_indexes):
+            hypo_ddls.append(
+                format_and_validate_index_ddl(
+                    f"hypo_tmp_{i}",
+                    str(idx["table"]).strip(),
+                    [str(c).strip() for c in idx["columns"]],
+                    using=str(idx.get("using", "btree")).strip().lower(),
+                    where=idx.get("where"),
+                )
+            )
 
     # Reuse postgres-mcp's parametric placeholder substitution when $1, $2... are present
     use_generic_plan = False
@@ -241,6 +270,10 @@ async def explain_with_hints(
         conn.add_notice_handler(_on_notice)
         try:
             async with conn.cursor(row_factory=dict_row) as cur:
+                if hypo_ddls:
+                    await cur.execute("SELECT hypopg_reset()")
+                    for ddl in hypo_ddls:
+                        await cur.execute("SELECT hypopg_create_index(%s)", (ddl,))
                 await cur.execute("BEGIN TRANSACTION READ ONLY")
                 try:
                     await cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
@@ -251,6 +284,8 @@ async def explain_with_hints(
                     row = await cur.fetchone()
                 finally:
                     await cur.execute("ROLLBACK")
+                    if hypo_ddls:
+                        await cur.execute("SELECT hypopg_reset()")
         finally:
             conn.remove_notice_handler(_on_notice)
 
@@ -443,6 +478,31 @@ def format_and_validate_index_ddl(
     return ddl
 
 
+async def cleanup_orphan_eval_indexes(eval_pool: DbConnPool) -> list[str]:
+    """Drop any leftover tmp_adv_idx_* indexes on an isolated *_eval database (crash/power-off recovery)."""
+    dropped: list[str] = []
+    async_pool = await eval_pool.pool_connect()
+    async with async_pool.connection() as conn:
+        await conn.set_autocommit(True)
+        try:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SELECT current_database() AS db")
+                db_name = (await cur.fetchone())["db"]
+                if not db_name.endswith("_eval"):
+                    raise PermissionError(f"Refusing orphan index cleanup on non-_eval database '{db_name}'.")
+                await cur.execute(
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'tmp_adv_idx_%'"
+                )
+                for r in await cur.fetchall():
+                    idx = r["indexname"]
+                    if _IDENT_RE.match(idx):
+                        await cur.execute(f"DROP INDEX IF EXISTS {idx}")
+                        dropped.append(idx)
+        finally:
+            await conn.set_autocommit(False)
+    return dropped
+
+
 async def evaluate_real_indexes(
     eval_pool: DbConnPool,
     sql: str,
@@ -450,71 +510,330 @@ async def evaluate_real_indexes(
     warmup_runs: int = 1,
     timed_runs: int = 1,
     timeout_ms: int = 180_000,
+    hints: str | None = None,
 ) -> dict[str, Any]:
-    """Phase-2 evaluation: create real index(es) on an isolated *_eval clone DB, measure EXPLAIN ANALYZE, then drop them."""
+    """Phase-2 evaluation: create real index(es) on *_eval clone, optionally apply pg_hint_plan hints, benchmark, then drop."""
     if not indexes:
         raise ValueError("Provide at least one index definition to evaluate.")
 
+    hint_block = normalize_hint_block(hints) if (hints and hints.strip()) else None
     created_names: list[str] = []
     build_times_ms: list[float] = []
-    clean_sql = sql.strip().rstrip(";")
+    clean_sql = _strip_leading_hints(sql).rstrip(";")
+    explain_sql = (
+        f"{hint_block}\nEXPLAIN (ANALYZE, FORMAT JSON) {clean_sql}"
+        if hint_block
+        else f"EXPLAIN (ANALYZE, FORMAT JSON) {clean_sql}"
+    )
+
+    notices: list[tuple[str, str, str | None]] = []
+
+    def _on_notice(diag: Any) -> None:
+        notices.append((diag.severity or "", diag.message_primary or "", diag.message_detail))
 
     async_pool = await eval_pool.pool_connect()
     async with async_pool.connection() as conn:
         await conn.set_autocommit(True)
-        async with conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute("SELECT current_database() AS db")
-            db_name = (await cur.fetchone())["db"]
-            if not db_name.endswith("_eval"):
-                raise PermissionError(
-                    f"Refusing to materialize indexes on '{db_name}'. Phase-2 evaluation is restricted to '*_eval' clone databases."
+        if hint_block:
+            conn.add_notice_handler(_on_notice)
+        try:
+            async with conn.cursor(row_factory=dict_row) as cur:
+                await cur.execute("SELECT current_database() AS db")
+                db_name = (await cur.fetchone())["db"]
+                if not db_name.endswith("_eval"):
+                    raise PermissionError(
+                        f"Refusing to materialize indexes on '{db_name}'. Phase-2 evaluation is restricted to '*_eval' clone databases."
+                    )
+
+                try:
+                    touched_tables: set[str] = set()
+                    for i, idx in enumerate(indexes):
+                        table = str(idx["table"]).strip()
+                        cols = [str(c).strip() for c in idx["columns"]]
+                        using = str(idx.get("using", "btree")).strip().lower()
+                        where = idx.get("where")
+                        idx_name = f"tmp_adv_idx_{int(time.time() * 1000)}_{i}"
+                        ddl = format_and_validate_index_ddl(idx_name, table, cols, using=using, where=where)
+                        t0 = time.perf_counter()
+                        await cur.execute(ddl)
+                        build_times_ms.append(round((time.perf_counter() - t0) * 1000, 2))
+                        created_names.append(idx_name)
+                        touched_tables.add(table)
+
+                    for table in sorted(touched_tables):
+                        await cur.execute(f"ANALYZE {table}")
+
+                    await cur.execute(f"SET statement_timeout = {int(timeout_ms)}")
+                    if hint_block:
+                        await cur.execute("SET pg_hint_plan.enable_hint = on")
+                        await cur.execute("SET pg_hint_plan.debug_print = on")
+                        await cur.execute("SET pg_hint_plan.message_level = notice")
+
+                    for _ in range(max(0, warmup_runs)):
+                        await cur.execute(explain_sql)
+                        await cur.fetchone()
+
+                    timings_ms: list[float] = []
+                    last_plan_json: dict[str, Any] = {}
+                    for _ in range(max(1, timed_runs)):
+                        notices.clear()
+                        await cur.execute(explain_sql)
+                        last_plan_json = (await cur.fetchone())["QUERY PLAN"][0]
+                        timings_ms.append(float(last_plan_json["Execution Time"]))
+
+                    timings_sorted = sorted(timings_ms)
+                    median_ms = timings_sorted[len(timings_sorted) // 2]
+                    artifact = ExplainPlanArtifact.from_json_data(last_plan_json)
+
+                    out: dict[str, Any] = {
+                        "eval_database": db_name,
+                        "created_indexes": created_names,
+                        "index_build_times_ms": build_times_ms,
+                        "timed_execution_ms": timings_ms,
+                        "median_execution_ms": round(median_ms, 3),
+                        "total_cost": last_plan_json["Plan"].get("Total Cost"),
+                        "plan_text": artifact.to_text(),
+                    }
+                    if hint_block:
+                        out["hints"] = hint_block
+                        out["hint_report"] = parse_hint_notices(notices).to_dict()
+                    return out
+                finally:
+                    await cur.execute("RESET statement_timeout")
+                    if hint_block:
+                        await cur.execute("RESET pg_hint_plan.debug_print")
+                        await cur.execute("RESET pg_hint_plan.message_level")
+                    for idx_name in created_names:
+                        await cur.execute(f"DROP INDEX IF EXISTS {idx_name}")
+        finally:
+            if hint_block:
+                conn.remove_notice_handler(_on_notice)
+            await conn.set_autocommit(False)
+
+
+class _WriteStmtBlocker(Visitor):
+    def __init__(self) -> None:
+        self.forbidden: str | None = None
+
+    def _hit(self, name: str) -> None:
+        if self.forbidden is None:
+            self.forbidden = name
+
+    def visit_InsertStmt(self, ancestors: Any, node: InsertStmt) -> None:
+        self._hit("INSERT")
+
+    def visit_UpdateStmt(self, ancestors: Any, node: UpdateStmt) -> None:
+        self._hit("UPDATE")
+
+    def visit_DeleteStmt(self, ancestors: Any, node: DeleteStmt) -> None:
+        self._hit("DELETE")
+
+    def visit_MergeStmt(self, ancestors: Any, node: MergeStmt) -> None:
+        self._hit("MERGE")
+
+    def visit_CreateStmt(self, ancestors: Any, node: CreateStmt) -> None:
+        self._hit("CREATE")
+
+    def visit_DropStmt(self, ancestors: Any, node: DropStmt) -> None:
+        self._hit("DROP")
+
+    def visit_TruncateStmt(self, ancestors: Any, node: TruncateStmt) -> None:
+        self._hit("TRUNCATE")
+
+    def visit_CopyStmt(self, ancestors: Any, node: CopyStmt) -> None:
+        self._hit("COPY")
+
+
+def validate_readonly_select(sql: str) -> str:
+    """AST-validate that a rewritten SQL query is a single pure read-only SELECT/WITH query."""
+    clean = _strip_leading_hints(sql).strip().rstrip(";").strip()
+    if not clean:
+        raise ValueError("Rewritten SQL must not be empty.")
+    try:
+        stmts = pglast.parse_sql(clean)
+    except ParseError as exc:
+        raise ValueError(f"SQL syntax error: {exc}") from exc
+    if len(stmts) != 1 or not isinstance(stmts[0].stmt, SelectStmt):
+        raise ValueError("Rewritten SQL must be a single SELECT (or WITH ... SELECT) statement.")
+    stmt: SelectStmt = stmts[0].stmt
+    if getattr(stmt, "intoClause", None) is not None:
+        raise ValueError("SELECT INTO is not permitted.")
+    checker = _WriteStmtBlocker()
+    checker(stmt)
+    if checker.forbidden:
+        raise ValueError(f"Forbidden write operation ({checker.forbidden}) inside rewritten SQL.")
+    return clean
+
+
+def _normalize_cell(v: Any) -> tuple[int, Any]:
+    """Normalize a DB cell for type-tolerant sorting and exact comparison (int/float/Decimal unified)."""
+    if v is None:
+        return (0, "")
+    if isinstance(v, bool):
+        return (1, int(v))
+    if isinstance(v, (int, float, Decimal)):
+        fv = float(v)
+        if math.isnan(fv):
+            return (2, "NaN")
+        return (2, round(fv, 6))
+    if isinstance(v, (datetime, date)):
+        return (3, v.isoformat())
+    return (4, str(v))
+
+
+def serialize_result_rows(rows: list[tuple[Any, ...]]) -> list[list[Any]]:
+    """Convert raw DB tuples into JSON-serializable rows preserving NULLs and high-precision numbers."""
+    out: list[list[Any]] = []
+    for row in rows:
+        srow: list[Any] = []
+        for v in row:
+            if v is None or isinstance(v, (bool, int, str)):
+                srow.append(v)
+            elif isinstance(v, Decimal):
+                # Preserve exact integer if integral, else float
+                srow.append(int(v) if v == int(v) else float(v))
+            elif isinstance(v, float):
+                srow.append(None if math.isnan(v) else v)
+            elif isinstance(v, (datetime, date)):
+                srow.append(v.isoformat())
+            else:
+                srow.append(str(v))
+        out.append(srow)
+    return out
+
+
+def _cells_equal(a: Any, b: Any, float_tol: float = 1e-6) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, bool) or isinstance(b, bool):
+        return bool(a) == bool(b) and type(a) is type(b)
+    if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
+        fa, fb = float(a), float(b)
+        if math.isnan(fa) and math.isnan(fb):
+            return True
+        scale = max(1.0, abs(fa), abs(fb))
+        return abs(fa - fb) <= float_tol * scale
+    if isinstance(a, (datetime, date)):
+        a = a.isoformat()
+    if isinstance(b, (datetime, date)):
+        b = b.isoformat()
+    return str(a) == str(b)
+
+
+def compare_result_sets(
+    expected_rows: list[list[Any]] | list[tuple[Any, ...]],
+    actual_rows: list[list[Any]] | list[tuple[Any, ...]],
+    float_tol: float = 1e-6,
+    check_order: bool = False,
+) -> tuple[bool, str]:
+    """Compare two query result sets (multiset by default, or ordered when check_order=True)."""
+    if len(expected_rows) != len(actual_rows):
+        return False, f"Row count mismatch: expected {len(expected_rows)}, got {len(actual_rows)}"
+    if not expected_rows:
+        return True, "EXACT_MATCH (0 rows)"
+    exp_cols = len(expected_rows[0])
+    act_cols = len(actual_rows[0])
+    if exp_cols != act_cols:
+        return False, f"Column count mismatch: expected {exp_cols}, got {act_cols}"
+
+    if check_order:
+        seq_e = expected_rows
+        seq_a = actual_rows
+    else:
+        seq_e = sorted(expected_rows, key=lambda r: tuple(_normalize_cell(c) for c in r))
+        seq_a = sorted(actual_rows, key=lambda r: tuple(_normalize_cell(c) for c in r))
+
+    for i, (re_row, ra_row) in enumerate(zip(seq_e, seq_a)):
+        for j, (ce, ca) in enumerate(zip(re_row, ra_row)):
+            if not _cells_equal(ce, ca, float_tol=float_tol):
+                return (
+                    False,
+                    f"Value mismatch at {'row' if check_order else 'sorted row'} {i}, col {j}: "
+                    f"expected {ce!r}, got {ca!r}",
                 )
+    return True, f"EXACT_MATCH ({len(actual_rows)} rows)"
 
+
+async def _fetch_query_rows(
+    pool: DbConnPool,
+    clean_sql: str,
+    timeout_ms: int,
+    max_rows: int = 100_000,
+) -> list[list[Any]]:
+    async_pool = await pool.pool_connect()
+    async with async_pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("BEGIN TRANSACTION READ ONLY")
             try:
-                touched_tables: set[str] = set()
-                for i, idx in enumerate(indexes):
-                    table = str(idx["table"]).strip()
-                    cols = [str(c).strip() for c in idx["columns"]]
-                    using = str(idx.get("using", "btree")).strip().lower()
-                    where = idx.get("where")
-                    idx_name = f"tmp_adv_idx_{int(time.time() * 1000)}_{i}"
-                    ddl = format_and_validate_index_ddl(idx_name, table, cols, using=using, where=where)
-                    t0 = time.perf_counter()
-                    await cur.execute(ddl)
-                    build_times_ms.append(round((time.perf_counter() - t0) * 1000, 2))
-                    created_names.append(idx_name)
-                    touched_tables.add(table)
+                await cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                await cur.execute(clean_sql)
+                rows = await cur.fetchmany(max_rows + 1)
+                if len(rows) > max_rows:
+                    raise ValueError(f"Result set exceeded {max_rows} rows limit for equivalence checking.")
+                return serialize_result_rows(rows)
+            finally:
+                await cur.execute("ROLLBACK")
 
-                for table in sorted(touched_tables):
-                    await cur.execute(f"ANALYZE {table}")
 
-                await cur.execute(f"SET statement_timeout = {int(timeout_ms)}")
+async def evaluate_sql_rewrite(
+    pool: DbConnPool,
+    rewritten_sql: str,
+    original_sql: str | None = None,
+    expected_rows: list[list[Any]] | None = None,
+    check_order: bool = False,
+    warmup_runs: int = 1,
+    timed_runs: int = 1,
+    timeout_ms: int = 180_000,
+    max_rows: int = 100_000,
+) -> dict[str, Any]:
+    """Validate read-only SQL rewrite, check empirical result-set equivalence, and measure EXPLAIN ANALYZE if equivalent."""
+    clean_rewrite = validate_readonly_select(rewritten_sql)
+    if expected_rows is None:
+        if not original_sql:
+            raise ValueError("Provide either expected_rows or original_sql for equivalence verification.")
+        clean_orig = validate_readonly_select(original_sql)
+        expected_rows = await _fetch_query_rows(pool, clean_orig, timeout_ms=timeout_ms, max_rows=max_rows)
+
+    actual_rows = await _fetch_query_rows(pool, clean_rewrite, timeout_ms=timeout_ms, max_rows=max_rows)
+    eq_ok, eq_detail = compare_result_sets(expected_rows, actual_rows, check_order=check_order)
+    if not eq_ok:
+        return {
+            "equivalent": False,
+            "equivalence_detail": eq_detail,
+            "row_count": len(actual_rows),
+            "median_execution_ms": None,
+            "total_cost": None,
+            "plan_text": None,
+        }
+
+    # Equivalent! Now run warm-up + timed EXPLAIN (ANALYZE, FORMAT JSON)
+    async_pool = await pool.pool_connect()
+    async with async_pool.connection() as conn:
+        async with conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute("BEGIN TRANSACTION READ ONLY")
+            try:
+                await cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
                 for _ in range(max(0, warmup_runs)):
-                    await cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean_sql}")
+                    await cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean_rewrite}")
                     await cur.fetchone()
-
                 timings_ms: list[float] = []
                 last_plan_json: dict[str, Any] = {}
                 for _ in range(max(1, timed_runs)):
-                    await cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean_sql}")
+                    await cur.execute(f"EXPLAIN (ANALYZE, FORMAT JSON) {clean_rewrite}")
                     last_plan_json = (await cur.fetchone())["QUERY PLAN"][0]
                     timings_ms.append(float(last_plan_json["Execution Time"]))
-
-                timings_sorted = sorted(timings_ms)
-                median_ms = timings_sorted[len(timings_sorted) // 2]
-                artifact = ExplainPlanArtifact.from_json_data(last_plan_json)
-
-                return {
-                    "eval_database": db_name,
-                    "created_indexes": created_names,
-                    "index_build_times_ms": build_times_ms,
-                    "timed_execution_ms": timings_ms,
-                    "median_execution_ms": round(median_ms, 3),
-                    "total_cost": last_plan_json["Plan"].get("Total Cost"),
-                    "plan_text": artifact.to_text(),
-                }
             finally:
-                await cur.execute("RESET statement_timeout")
-                for idx_name in created_names:
-                    await cur.execute(f"DROP INDEX IF EXISTS {idx_name}")
-                await conn.set_autocommit(False)
+                await cur.execute("ROLLBACK")
+
+    timings_sorted = sorted(timings_ms)
+    median_ms = timings_sorted[len(timings_sorted) // 2]
+    artifact = ExplainPlanArtifact.from_json_data(last_plan_json)
+    return {
+        "equivalent": True,
+        "equivalence_detail": eq_detail,
+        "row_count": len(actual_rows),
+        "timed_execution_ms": timings_ms,
+        "median_execution_ms": round(median_ms, 3),
+        "total_cost": last_plan_json["Plan"].get("Total Cost"),
+        "plan_text": artifact.to_text(),
+    }

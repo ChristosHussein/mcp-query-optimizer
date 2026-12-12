@@ -11,12 +11,16 @@ from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from decimal import Decimal
+from postgres_mcp.advisory import compare_result_sets
 from postgres_mcp.advisory import evaluate_real_indexes
 from postgres_mcp.advisory import explain_with_hints
 from postgres_mcp.advisory import format_and_validate_index_ddl
 from postgres_mcp.advisory import get_table_stats
 from postgres_mcp.advisory import normalize_hint_block
 from postgres_mcp.advisory import parse_hint_notices
+from postgres_mcp.advisory import serialize_result_rows
+from postgres_mcp.advisory import validate_readonly_select
 from postgres_mcp.explain import ExplainPlanTool
 from postgres_mcp.sql import DbConnPool
 from postgres_mcp.sql import SqlDriver
@@ -69,7 +73,35 @@ def test_unit_helpers() -> None:
     assert parsed.not_used == ["IndexScan(z)"]
     assert len(parsed.warnings) == 1
     assert not parsed.all_applied
-    print("[PASS] Unit checks: hints, AST index DDL & notice parser")
+
+    # Read-only SQL rewrite AST guard (allows SELECT / WITH SELECT; blocks writes, SELECT INTO, multi-stmt)
+    assert validate_readonly_select("WITH c AS (SELECT 1 AS x) SELECT x FROM c;") == "WITH c AS (SELECT 1 AS x) SELECT x FROM c"
+    for bad_sql in [
+        "",
+        "DELETE FROM title",
+        "SELECT 1; DROP TABLE title",
+        "WITH d AS (DELETE FROM title RETURNING id) SELECT * FROM d",
+        "SELECT * INTO evil_tbl FROM title",
+        "UPDATE title SET title = 'x'",
+    ]:
+        try:
+            validate_readonly_select(bad_sql)
+            raise AssertionError(f"Expected ValueError for unsafe SQL: {bad_sql!r}")
+        except ValueError:
+            pass
+
+    # Empirical result-set equivalence checker (int vs Decimal, NULLs, multiset order, float tol, ordered mode)
+    ok, _ = compare_result_sets([[42, None, "a"], [10, 3.1415926, "b"]], [[Decimal("10"), Decimal("3.1415927"), "b"], [Decimal("42"), None, "a"]])
+    assert ok
+    bad_cnt, msg_cnt = compare_result_sets([[1]], [[1], [2]])
+    assert not bad_cnt and "Row count mismatch" in msg_cnt
+    bad_val, msg_val = compare_result_sets([[100]], [[101]])
+    assert not bad_val and "Value mismatch" in msg_val
+    bad_ord, _ = compare_result_sets([[1], [2]], [[2], [1]], check_order=True)
+    assert not bad_ord
+    assert serialize_result_rows([(Decimal("5.00"), Decimal("2.5"), None)]) == [[5, 2.5, None]]
+
+    print("[PASS] Unit checks: hints, AST index DDL, SQL rewrite guard, equivalence checker & notice parser")
 
 
 async def test_live_imdb_tools() -> None:

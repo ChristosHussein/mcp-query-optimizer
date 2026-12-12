@@ -1,0 +1,120 @@
+# Pre-Experiment Measurement Contract — Definitive Local Multi-Lever Suite (v4.0.0)
+# Clean Fresh Start: 100% On-Premise Gemma 4 12B (RTX 5080) across JOB (113q), TPC-H SF=10 (22q), and STATS-CEB (146q)
+# Four Systematic Optimization Phases: A (Hints), B (Indexes), C (Hints + Indexes), D (Equivalence-Verified SQL Rewrites)
+
+contract_version: "4.0.0"
+declared_date: "2026-12-12"
+status: "FROZEN_PRE_RUN"
+thesis_title: "MCP-Driven Query Optimization Advisory for Relational Databases"
+
+hardware_and_engine:
+  cpu: "AMD Ryzen 5 9600X (6C/12T)"
+  ram_gb: 31.6
+  gpu: "NVIDIA GeForce RTX 5080 (16 GB GDDR7)"
+  dbms: "PostgreSQL 16 (Docker thesis-pg16: pg_hint_plan 1.6.3, HypoPG 1.4.5, pg_stat_statements 1.10)"
+  pg_settings:
+    shared_buffers: "4GB"
+    effective_cache_size: "16GB"
+    work_mem: "256MB"
+    maintenance_work_mem: "2GB"
+    max_parallel_workers_per_gather: 2
+    random_page_cost: 1.1
+
+local_llm_configuration:
+  engine: "Ollama v0.40.21 (local OpenAI-compatible API at http://127.0.0.1:11434/v1)"
+  model: "gemma4:12b"
+  placement: "100% GPU (RTX 5080, ~9.5 GB total VRAM with q8_0 KV cache, ~189 tok/s)"
+  context_length: 24576
+  flash_attention: true
+  kv_cache_type: "q8_0"
+  temperature: 0.2
+  concurrency: 1
+  rationale_for_model: "Selected via empirical bake-off on RTX 5080: gemma4:12b runs 100% GPU at 24576 context (~189 tok/s) with verified native tool calling and exact SQL rewrite reasoning, whereas gemma4:26b exceeded 16 GB VRAM at 24576 context."
+
+benchmarks:
+  job:
+    database: "imdb"
+    schema_type: "21 PKs + 23 FK indexes (standard JOB / Bao / LLMSteer setup)"
+    total_queries: 113
+    timeout_s: 180
+    active_phases: ["A", "D"]
+    anti_contamination_reference: "Archived v2 imdb_anon runs (archive/results/v2/v2_*_imdb_anon_k6/) already demonstrated zero-leakage generalization (up to 91.5% speedup retention under 100% schema anonymization)."
+  tpch:
+    database: "tpch"
+    eval_clone: "tpch_eval"
+    schema_type: "TPC-H SF=10, Primary Keys only (no secondary indexes)"
+    total_queries: 22
+    timeout_s: 180
+    active_phases: ["A", "B", "C", "D"]
+  stats_ceb:
+    database: "stats_ceb"
+    eval_clone: "stats_ceb_eval"
+    schema_type: "Real-world VLDB 2022 Stats StackExchange Q&A (8 tables, heavy skew & multi-way joins)"
+    total_queries: 146
+    timeout_s: 60
+    active_phases: ["A", "B", "C", "D"]
+
+optimization_phases:
+  A:
+    name: "hints"
+    action_space: "pg_hint_plan join order, join operator, and scan hints (normalized via normalize_hint_block())"
+    safety_guarantee: "Read-only transaction; empirical EXPLAIN ANALYZE verification; 0.0% regressions."
+  B:
+    name: "indexes"
+    action_space: "2-phase HypoPG (>=5% estimated cost drop) -> real B-tree / pglast AST-validated expression & partial WHERE indexes on *_eval"
+    safety_guarantee: "Strict *_eval clone guard + pglast AST subquery/injection blocker + unconditional DROP INDEX cleanup; 0.0% regressions."
+  C:
+    name: "hints_indexes"
+    action_space: "Joint HypoPG + pg_hint_plan exploration -> simultaneous real index materialization and pg_hint_plan steering on *_eval"
+    safety_guarantee: "Combines Phase A & Phase B guards; 0.0% regressions."
+  D:
+    name: "rewrites"
+    action_space: "Equivalence-verified read-only PostgreSQL SELECT / WITH ... SELECT rewrites (e.g., pre-aggregation CTEs, subquery decorrelation, predicate pushdown)"
+    safety_guarantee: "pglast single-SELECT write-blocker AST check + exact empirical multiset result-set equivalence against pre-cached ground truth (float tol 1e-6, exact order when top-level ORDER BY + LIMIT); 0.0% regressions."
+
+protocol:
+  fixed_rounds_K: 20
+  skip_fast_ms: 50.0
+  skip_fast_justification: "Empirical audit in archived v3 full-JOB run proved only 1/29 queries <=50 ms improved by >5% (saving 0.9 ms across 174 rounds). All queries <=50 ms still execute and log Round-0 baseline so total workload sums cover 100% of queries."
+  max_tool_calls_per_round: 2
+  warmup_protocol: "1 warm-up + 1 timed EXPLAIN ANALYZE per candidate (serialized via strict asyncio.Lock; concurrency=1 isolates GPU and CPU)."
+  dynamic_bad_plan_timeout_cap: "min(timeout_s, max(15, ceil(2.5 * best_ms / 1000))) on Phases A, C, D"
+  pareto_knee_method: "Formal Kneedle algorithm (maximum normalized perpendicular distance from K=1..20 chord) computed independently for every phase A, B, C, D on both Rounds-vs-Reduction and Tokens-vs-Reduction."
+  acceptance_threshold_pct: 2.0
+  improved_threshold_pct: 5.0
+  regressed_threshold_pct: 5.0
+  resumability: "Round-level atomic flush to queries.jsonl + automatic tmp_adv_idx_* orphan cleanup on startup."
+
+non_llm_baselines:
+  pre_existing_frozen:
+    - "results/baselines/pg_default_job_v1 (JOB 113q)"
+    - "results/baselines/pg_default_tpch_v1 (TPC-H 22q)"
+    - "results/baselines/bao_oracle_all48_job_v1 (JOB 113q, 49 arms)"
+    - "results/baselines/llmsteer_job_v1 (JOB 113q, 10-fold CV)"
+  new_baselines_to_run:
+    - "pg_default_stats_ceb (STATS-CEB 146q)"
+    - "pg_dp_job (JOB 113q, join_collapse_limit=20, from_collapse_limit=20)"
+    - "pg_dp_stats_ceb (STATS-CEB 146q, join_collapse_limit=20, from_collapse_limit=20)"
+    - "bao_oracle_stats_ceb (STATS-CEB 146q, 49 arms)"
+    - "dta_tpch (TPC-H 22q, Greedy DatabaseTuningAdvisor -> tpch_eval)"
+    - "dta_stats_ceb (STATS-CEB 146q, Greedy DatabaseTuningAdvisor -> stats_ceb_eval)"
+    - "random_hints_job_k20 (JOB 113q, budget-matched K=20 random valid pg_hint_plan)"
+    - "random_hints_stats_ceb_k20 (STATS-CEB 146q, budget-matched K=20 random valid pg_hint_plan)"
+    - "rule_rewriter_job (JOB 113q, deterministic rule-based SQL rewriter + equivalence check)"
+    - "rule_rewriter_tpch (TPC-H 22q, deterministic rule-based SQL rewriter + equivalence check)"
+    - "rule_rewriter_stats_ceb (STATS-CEB 146q, deterministic rule-based SQL rewriter + equivalence check)"
+
+planned_llm_runs:
+  # JOB (113q) — Phases A & D
+  - {run_id: "gemma4_12b_job_phaseA_hints_k20", benchmark: "job", phase: "A", K: 20}
+  - {run_id: "gemma4_12b_job_phaseD_rewrites_k20", benchmark: "job", phase: "D", K: 20}
+  # TPC-H SF=10 (22q) — Phases A, B, C, D
+  - {run_id: "gemma4_12b_tpch_phaseA_hints_k20", benchmark: "tpch", phase: "A", K: 20}
+  - {run_id: "gemma4_12b_tpch_phaseB_indexes_k20", benchmark: "tpch", phase: "B", K: 20}
+  - {run_id: "gemma4_12b_tpch_phaseC_hints_indexes_k20", benchmark: "tpch", phase: "C", K: 20}
+  - {run_id: "gemma4_12b_tpch_phaseD_rewrites_k20", benchmark: "tpch", phase: "D", K: 20}
+  # STATS-CEB (146q) — Phases A, B, C, D
+  - {run_id: "gemma4_12b_stats_ceb_phaseA_hints_k20", benchmark: "stats_ceb", phase: "A", K: 20}
+  - {run_id: "gemma4_12b_stats_ceb_phaseB_indexes_k20", benchmark: "stats_ceb", phase: "B", K: 20}
+  - {run_id: "gemma4_12b_stats_ceb_phaseC_hints_indexes_k20", benchmark: "stats_ceb", phase: "C", K: 20}
+  - {run_id: "gemma4_12b_stats_ceb_phaseD_rewrites_k20", benchmark: "stats_ceb", phase: "D", K: 20}
