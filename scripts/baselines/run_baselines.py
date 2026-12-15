@@ -260,7 +260,7 @@ def run_llmsteer(
     from sklearn.metrics import precision_score
     from sklearn.metrics import recall_score
     from sklearn.metrics import roc_auc_score
-    from sklearn.model_selection import StratifiedKFold
+    from sklearn.model_selection import KFold
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import StandardScaler
     from sklearn.svm import SVC
@@ -290,23 +290,16 @@ def run_llmsteer(
     sql_map = dict(queries)
     sqls = [sql_map[qid] for qid in query_ids]
 
-    all_arm_ids = sorted({a for m in by_q.values() for a in m if a != 0})
-    best_alt_arm = -1
-    best_alt_label = ""
-    best_pot_total = float("inf")
-    for arm_id in all_arm_ids:
-        if any(arm_id not in by_q[q] for q in query_ids):
-            continue
-        pot_total = sum(min(by_q[q][0][1], by_q[q][arm_id][1]) for q in query_ids)
-        if pot_total < best_pot_total:
-            best_pot_total = pot_total
-            best_alt_arm = arm_id
-            best_alt_label = by_q[query_ids[0]][arm_id][0]
+    complete_arm_ids = [
+        arm_id
+        for arm_id in sorted({a for m in by_q.values() for a in m if a != 0})
+        if all(arm_id in by_q[q] for q in query_ids)
+    ]
+    if not complete_arm_ids:
+        raise RuntimeError(f"No complete alternative Bao arm found across all {len(query_ids)} queries in {arm_path}.")
 
     pg_ms = np.array([by_q[q][0][1] for q in query_ids], dtype=np.float64)
-    alt_ms = np.array([by_q[q][best_alt_arm][1] for q in query_ids], dtype=np.float64)
-    y = (alt_ms < pg_ms).astype(int)
-    print(f"=== {run_id} ({len(query_ids)}q, alt arm {best_alt_arm} '{best_alt_label}': {int(y.sum())}/{len(y)} faster) ===")
+    print(f"=== {run_id} ({len(query_ids)}q, {len(complete_arm_ids)} candidate arms, leakage-free {folds}-fold nested CV) ===")
 
     cache_path = ROOT / "results" / "cache" / f"{benchmark}_embeddings_{embed_model}.npz"
     if cache_path.exists():
@@ -344,27 +337,54 @@ def run_llmsteer(
         np.savez(cache_path, query_ids=np.asarray(query_ids), model=embed_model, embeddings=X)
         print(f"Computed and cached {X.shape} embeddings to {cache_path}")
 
-    n_splits = min(folds, int(min(y.sum(), (1 - y).sum())))
-    if n_splits < 2:
-        oof_pred = np.zeros(len(y), dtype=int)
-        oof_score = np.zeros(len(y), dtype=np.float64)
-    else:
-        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
-        oof_pred = np.zeros(len(y), dtype=int)
-        oof_score = np.zeros(len(y), dtype=np.float64)
-        for train_idx, test_idx in skf.split(X, y):
+    n_splits = min(folds, len(query_ids))
+    kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    oof_pred = np.zeros(len(query_ids), dtype=int)
+    oof_score = np.zeros(len(query_ids), dtype=np.float64)
+    alt_ms = np.zeros(len(query_ids), dtype=np.float64)
+    y = np.zeros(len(query_ids), dtype=int)
+    chosen_arm_ids: list[int] = [0] * len(query_ids)
+    chosen_arm_labels: list[str] = [""] * len(query_ids)
+    fold_arms: list[dict[str, Any]] = []
+
+    for fold_idx, (train_idx, test_idx) in enumerate(kf.split(X)):
+        # Select alternative arm strictly on training fold to prevent test-set leakage.
+        train_qids = [query_ids[i] for i in train_idx]
+        fold_arm = min(
+            complete_arm_ids,
+            key=lambda a: sum(min(by_q[q][0][1], by_q[q][a][1]) for q in train_qids),
+        )
+        fold_label = by_q[train_qids[0]][fold_arm][0]
+        fold_arms.append({"fold": fold_idx, "arm_index": fold_arm, "arm_label": fold_label})
+
+        train_alt = np.array([by_q[query_ids[i]][fold_arm][1] for i in train_idx], dtype=np.float64)
+        y_train = (train_alt < pg_ms[train_idx]).astype(int)
+        test_alt = np.array([by_q[query_ids[i]][fold_arm][1] for i in test_idx], dtype=np.float64)
+        alt_ms[test_idx] = test_alt
+        y[test_idx] = (test_alt < pg_ms[test_idx]).astype(int)
+        for i in test_idx:
+            chosen_arm_ids[i] = fold_arm
+            chosen_arm_labels[i] = fold_label
+
+        if 0 < int(y_train.sum()) < len(y_train):
             n_comp = min(50, len(train_idx) - 1, X.shape[1])
             clf = make_pipeline(
                 StandardScaler(),
                 PCA(n_components=n_comp, random_state=seed),
                 SVC(kernel="rbf", C=1.0, class_weight="balanced", probability=True, random_state=seed),
             )
-            clf.fit(X[train_idx], y[train_idx])
+            clf.fit(X[train_idx], y_train)
             oof_pred[test_idx] = clf.predict(X[test_idx])
             oof_score[test_idx] = clf.predict_proba(X[test_idx])[:, 1]
+        else:
+            const_cls = int(y_train[0]) if len(y_train) else 0
+            oof_pred[test_idx] = const_cls
+            oof_score[test_idx] = float(const_cls)
 
     steer_ms = np.where(oof_pred == 1, alt_ms, pg_ms)
     opt_binary_ms = np.minimum(pg_ms, alt_ms)
+    modal_arm = max({f["arm_index"] for f in fold_arms}, key=lambda a: sum(1 for f in fold_arms if f["arm_index"] == a))
+    modal_label = next(f["arm_label"] for f in fold_arms if f["arm_index"] == modal_arm)
     commit = git_commit()
 
     with out_path.open("w", encoding="utf-8") as fh:
@@ -372,7 +392,10 @@ def run_llmsteer(
             fh.write(json.dumps({
                 "run_id": run_id, "git_commit": commit, "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "benchmark": benchmark, "query_id": qid, "method_id": "llmsteer_baseline", "round_index": 0,
-                "proposed_action": best_alt_label if oof_pred[i] == 1 else "default", "action_valid": True,
+                "proposed_action": chosen_arm_labels[i] if oof_pred[i] == 1 else "default",
+                "fold_alt_arm_index": chosen_arm_ids[i],
+                "fold_alt_arm_label": chosen_arm_labels[i],
+                "action_valid": True,
                 "execution_latency_ms": round(float(steer_ms[i]), 3),
                 "pg_default_latency_ms": round(float(pg_ms[i]), 3),
                 "alt_latency_ms": round(float(alt_ms[i]), 3),
@@ -382,7 +405,9 @@ def run_llmsteer(
 
     summary = {
         "run_id": run_id, "git_commit": commit, "benchmark": benchmark, "method_id": "llmsteer_baseline",
-        "embed_model": embed_model, "alt_arm_index": best_alt_arm, "alt_arm_label": best_alt_label,
+        "cv_protocol": "leakage_free_nested_arm_selection_kfold",
+        "embed_model": embed_model, "alt_arm_index": modal_arm, "alt_arm_label": modal_label,
+        "fold_alt_arms": fold_arms,
         "query_count": len(query_ids),
         "pg_default_total_s": round(float(pg_ms.sum()) / 1000.0, 3),
         "llmsteer_total_s": round(float(steer_ms.sum()) / 1000.0, 3),

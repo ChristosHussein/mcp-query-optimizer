@@ -670,19 +670,23 @@ def validate_readonly_select(sql: str) -> str:
 
 
 def _normalize_cell(v: Any) -> tuple[int, Any]:
-    """Normalize a DB cell for type-tolerant sorting and exact comparison (int/float/Decimal unified)."""
+    """Normalize a DB cell for type-tolerant sorting (preserving exact integers)."""
     if v is None:
         return (0, "")
     if isinstance(v, bool):
         return (1, int(v))
-    if isinstance(v, (int, float, Decimal)):
+    if isinstance(v, int):
+        return (2, v)
+    if isinstance(v, Decimal) and v == int(v):
+        return (2, int(v))
+    if isinstance(v, (float, Decimal)):
         fv = float(v)
         if math.isnan(fv):
-            return (2, "NaN")
+            return (3, "NaN")
         return (2, round(fv, 6))
     if isinstance(v, (datetime, date)):
-        return (3, v.isoformat())
-    return (4, str(v))
+        return (4, v.isoformat())
+    return (5, str(v))
 
 
 def serialize_result_rows(rows: list[tuple[Any, ...]]) -> list[list[Any]]:
@@ -711,6 +715,11 @@ def _cells_equal(a: Any, b: Any, float_tol: float = 1e-6) -> bool:
         return a is None and b is None
     if isinstance(a, bool) or isinstance(b, bool):
         return bool(a) == bool(b) and type(a) is type(b)
+    # Exact equality for integers & integral Decimals (never apply relative float tolerance to COUNT/BIGINT!)
+    a_int = a if isinstance(a, int) else (int(a) if isinstance(a, Decimal) and a == int(a) else None)
+    b_int = b if isinstance(b, int) else (int(b) if isinstance(b, Decimal) and b == int(b) else None)
+    if a_int is not None and b_int is not None:
+        return a_int == b_int
     if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
         fa, fb = float(a), float(b)
         if math.isnan(fa) and math.isnan(fb):
@@ -730,15 +739,19 @@ def compare_result_sets(
     float_tol: float = 1e-6,
     check_order: bool = False,
 ) -> tuple[bool, str]:
-    """Compare two query result sets (multiset by default, or ordered when check_order=True)."""
+    """Compare two query result sets (multiset by default, or ordered when check_order=True).
+
+    Mismatch messages intentionally omit ground-truth counts and values so iterative LLM agents
+    cannot overfit rewrites to cached benchmark answers.
+    """
     if len(expected_rows) != len(actual_rows):
-        return False, f"Row count mismatch: expected {len(expected_rows)}, got {len(actual_rows)}"
+        return False, f"Row count mismatch: rewrite returned {len(actual_rows)} rows (differs from original query)"
     if not expected_rows:
         return True, "EXACT_MATCH (0 rows)"
     exp_cols = len(expected_rows[0])
     act_cols = len(actual_rows[0])
     if exp_cols != act_cols:
-        return False, f"Column count mismatch: expected {exp_cols}, got {act_cols}"
+        return False, f"Column count mismatch: rewrite returned {act_cols} columns (differs from original query)"
 
     if check_order:
         seq_e = expected_rows
@@ -752,8 +765,8 @@ def compare_result_sets(
             if not _cells_equal(ce, ca, float_tol=float_tol):
                 return (
                     False,
-                    f"Value mismatch at {'row' if check_order else 'sorted row'} {i}, col {j}: "
-                    f"expected {ce!r}, got {ca!r}",
+                    f"Value mismatch at {'row' if check_order else 'sorted row'} {i}, col {j} "
+                    f"(rewritten output differs from original query)",
                 )
     return True, f"EXACT_MATCH ({len(actual_rows)} rows)"
 

@@ -204,6 +204,14 @@ def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
 def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None:
     if not text:
         return None
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            norm = _normalize_proposal(json.loads(stripped, strict=False), phase)
+            if norm is not None:
+                return norm
+        except json.JSONDecodeError:
+            pass
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
     for raw in reversed(fenced):
         try:
@@ -212,15 +220,24 @@ def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None
                 return norm
         except json.JSONDecodeError:
             continue
+    # Scan top-level JSON objects left-to-right, advancing past decoded parents so nested index dicts never shadow them.
     dec = json.JSONDecoder(strict=False)
-    for m in reversed(list(re.finditer(r"\{", text))):
+    top_level: list[dict[str, Any]] = []
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx < 0:
+            break
         try:
-            parsed, _ = dec.raw_decode(text, m.start())
+            parsed, end = dec.raw_decode(text, idx)
             norm = _normalize_proposal(parsed, phase)
             if norm is not None:
-                return norm
+                top_level.append(norm)
+            pos = end
         except json.JSONDecodeError:
-            continue
+            pos = idx + 1
+    if top_level:
+        return top_level[-1]
     if phase == "D":
         sql_fenced = re.findall(r"```sql\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
         for raw_sql in reversed(sql_fenced):

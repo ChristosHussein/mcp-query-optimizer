@@ -94,13 +94,18 @@ def test_unit_helpers() -> None:
         except ValueError:
             pass
 
-    # Empirical result-set equivalence checker (int vs Decimal, NULLs, multiset order, float tol, ordered mode)
+    # Empirical result-set equivalence checker (exact integers, NULLs, multiset order, float tol, ordered mode, zero GT leakage)
     ok, _ = compare_result_sets([[42, None, "a"], [10, 3.1415926, "b"]], [[Decimal("10"), Decimal("3.1415927"), "b"], [Decimal("42"), None, "a"]])
     assert ok
+    # Distinct large integers MUST fail (no relative float tolerance on integer counts!)
+    bad_bigint, msg_bigint = compare_result_sets([[100_000_000]], [[100_000_050]])
+    assert not bad_bigint and "Value mismatch" in msg_bigint and "100000000" not in msg_bigint
+    bad_decint, _ = compare_result_sets([[Decimal("100000000")]], [[Decimal("100000050")]])
+    assert not bad_decint
     bad_cnt, msg_cnt = compare_result_sets([[1]], [[1], [2]])
-    assert not bad_cnt and "Row count mismatch" in msg_cnt
-    bad_val, msg_val = compare_result_sets([[100]], [[101]])
-    assert not bad_val and "Value mismatch" in msg_val
+    assert not bad_cnt and "Row count mismatch" in msg_cnt and "expected" not in msg_cnt.lower()
+    bad_val, msg_val = compare_result_sets([[987654]], [[101]])
+    assert not bad_val and "Value mismatch" in msg_val and "987654" not in msg_val
     bad_ord, _ = compare_result_sets([[1], [2]], [[2], [1]], check_order=True)
     assert not bad_ord
     assert serialize_result_rows([(Decimal("5.00"), Decimal("2.5"), None)]) == [[5, 2.5, None]]

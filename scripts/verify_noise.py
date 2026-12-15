@@ -438,9 +438,12 @@ def verify_run(args: argparse.Namespace) -> None:
             if eval_conn is not None:
                 eval_conn.close()
 
-    # Build workload-level summary across ALL queries in run (verified medians for verified queries, logged base for unchanged)
+    # Build workload-level summary across ALL queries in run:
+    # - raw_opt_all keeps UNCENSORED verified medians (for unbiased Wilcoxon significance testing!)
+    # - gated_opt_all conservatively reverts noise-rejected queries back to baseline median (reported separately)
     base_all: list[float] = []
-    opt_all: list[float] = []
+    raw_opt_all: list[float] = []
+    gated_opt_all: list[float] = []
     cvs: list[float] = []
     claimed_wins = 0
     verified_wins = 0
@@ -451,21 +454,26 @@ def verify_run(args: argparse.Namespace) -> None:
         if vr:
             cvs.append(float(vr["base_cv_pct"]))
             base_all.append(float(vr["base_median_ms"]))
+            raw_opt_all.append(float(vr["best_median_ms"]))
             if vr["noise_significant"]:
                 verified_wins += 1
-                opt_all.append(float(vr["best_median_ms"]))
+                gated_opt_all.append(float(vr["best_median_ms"]))
             else:
-                # Conservative: reject unverified noise wins back to baseline median
-                opt_all.append(float(vr["base_median_ms"]))
+                gated_opt_all.append(float(vr["base_median_ms"]))
         else:
             base_all.append(float(info["base_ms"]))
-            opt_all.append(float(info["base_ms"]))
+            raw_opt_all.append(float(info["base_ms"]))
+            gated_opt_all.append(float(info["base_ms"]))
 
     b_tot = sum(base_all)
-    o_tot = sum(opt_all)
-    red_pct = round(100.0 * (b_tot - o_tot) / max(b_tot, 1e-6), 2)
-    gm = round(math.exp(sum(math.log(max(b, 1e-6) / max(o, 1e-6)) for b, o in zip(base_all, opt_all)) / max(len(base_all), 1)), 4)
-    wilcox = wilcoxon_signed_rank(base_all, opt_all)
+    raw_o_tot = sum(raw_opt_all)
+    raw_red_pct = round(100.0 * (b_tot - raw_o_tot) / max(b_tot, 1e-6), 2)
+    raw_gm = round(math.exp(sum(math.log(max(b, 1e-6) / max(o, 1e-6)) for b, o in zip(base_all, raw_opt_all)) / max(len(base_all), 1)), 4)
+    gated_o_tot = sum(gated_opt_all)
+    gated_red_pct = round(100.0 * (b_tot - gated_o_tot) / max(b_tot, 1e-6), 2)
+    gated_gm = round(math.exp(sum(math.log(max(b, 1e-6) / max(o, 1e-6)) for b, o in zip(base_all, gated_opt_all)) / max(len(base_all), 1)), 4)
+    # Wilcoxon MUST run on uncensored paired measurements (base_all vs raw_opt_all) to avoid selection bias.
+    wilcox = wilcoxon_signed_rank(base_all, raw_opt_all)
     summary_obj = {
         "run_id": run_id,
         "benchmark": benchmark,
@@ -476,12 +484,15 @@ def verify_run(args: argparse.Namespace) -> None:
         "noise_verified_improved": verified_wins,
         "rejected_as_noise": max(0, claimed_wins - verified_wins),
         "verified_base_total_ms": round(b_tot, 2),
-        "verified_opt_total_ms": round(o_tot, 2),
-        "verified_reduction_pct": red_pct,
-        "verified_geo_mean_speedup": gm,
+        "raw_verified_opt_total_ms": round(raw_o_tot, 2),
+        "raw_verified_reduction_pct": raw_red_pct,
+        "raw_verified_geo_mean_speedup": raw_gm,
+        "conservative_gated_opt_total_ms": round(gated_o_tot, 2),
+        "conservative_gated_reduction_pct": gated_red_pct,
+        "conservative_gated_geo_mean_speedup": gated_gm,
         "pg_noise_median_cv_pct": round(statistics.median(cvs), 2) if cvs else None,
         "pg_noise_p90_cv_pct": round(quantile_linear(cvs, 0.90), 2) if cvs else None,
-        "wilcoxon_signed_rank": wilcox,
+        "wilcoxon_signed_rank_uncensored": wilcox,
     }
     out_summary.write_text(json.dumps(summary_obj, indent=2), encoding="utf-8")
     print(f"\n=== Summary -> {out_summary} ===")
@@ -500,6 +511,9 @@ def _self_test() -> None:
     assert w_sig["p_value"] < 0.01 and w_sig["method"] == "exact", w_sig
     w_tie = wilcoxon_signed_rank([100.0] * 30, [90.0] * 30)
     assert w_tie["p_value"] < 0.001 and w_tie["method"] == "normal_approx", w_tie
+    # Balanced symmetric noise must remain non-significant (unbiasedness check)
+    w_null = wilcoxon_signed_rank([100.0] * 10, [95.0, 105.0, 96.0, 104.0, 97.0, 103.0, 98.0, 102.0, 99.0, 101.0])
+    assert w_null["p_value"] > 0.5, w_null
     print("[PASS] verify_noise.py statistical self-tests passed!")
 
 
