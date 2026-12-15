@@ -233,6 +233,7 @@ async def explain_with_hints(
     if hypothetical_indexes and analyze:
         raise ValueError("Cannot use analyze=True together with hypothetical_indexes.")
 
+    hypo_names: set[str] = set()
     hypo_ddls: list[str] = []
     if hypothetical_indexes:
         for i, idx in enumerate(hypothetical_indexes):
@@ -274,13 +275,14 @@ async def explain_with_hints(
         conn.add_notice_handler(_on_notice)
         try:
             async with conn.cursor(row_factory=dict_row) as cur:
-                if hypo_ddls:
-                    await cur.execute("SELECT hypopg_reset()")
-                    for ddl in hypo_ddls:
-                        await cur.execute("SELECT hypopg_create_index(%s)", (ddl,))
                 await cur.execute("BEGIN TRANSACTION READ ONLY")
                 try:
                     await cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+                    if hypo_ddls:
+                        await cur.execute("SELECT hypopg_reset()")
+                        for ddl in hypo_ddls:
+                            await cur.execute("SELECT name FROM hypopg_create_index(%s) AS h(oid, name)", (ddl,))
+                            hypo_names.add((await cur.fetchone())["name"])
                     await cur.execute("SET LOCAL pg_hint_plan.enable_hint = on")
                     await cur.execute("SET LOCAL pg_hint_plan.debug_print = on")
                     await cur.execute("SET LOCAL pg_hint_plan.message_level = notice")
@@ -299,8 +301,17 @@ async def explain_with_hints(
     plan_json = row["QUERY PLAN"][0]
     artifact = ExplainPlanArtifact.from_json_data(plan_json)
     hint_report = parse_hint_notices(notices)
+    # Match the actual HypoPG names in this session, including bitmap scans.
+    used_hypo = set()
+    nodes = [plan_json["Plan"]]
+    while nodes:
+        node = nodes.pop()
+        if node.get("Index Name") in hypo_names:
+            used_hypo.add(node["Index Name"])
+        nodes.extend(node.get("Plans", []))
 
     return {
+        "used_hypothetical_indexes": sorted(used_hypo),
         "hints": hint_block,
         "hint_report": hint_report.to_dict(),
         "total_cost": plan_json["Plan"].get("Total Cost"),
@@ -495,7 +506,7 @@ async def cleanup_orphan_eval_indexes(eval_pool: DbConnPool) -> list[str]:
                 if not db_name.endswith("_eval"):
                     raise PermissionError(f"Refusing orphan index cleanup on non-_eval database '{db_name}'.")
                 await cur.execute(
-                    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'tmp_adv_idx_%'"
+                    "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname ~ '^tmp_adv_idx_([0-9]+_[0-9]+|[0-9a-f]{10})$'"
                 )
                 for r in await cur.fetchall():
                     idx = r["indexname"]
@@ -523,7 +534,7 @@ async def evaluate_real_indexes(
     hint_block = normalize_hint_block(hints) if (hints and hints.strip()) else None
     created_names: list[str] = []
     build_times_ms: list[float] = []
-    clean_sql = _strip_leading_hints(sql).rstrip(";")
+    clean_sql = validate_readonly_select(sql)
     explain_sql = (
         f"{hint_block}\nEXPLAIN (ANALYZE, FORMAT JSON) {clean_sql}"
         if hint_block
@@ -605,6 +616,7 @@ async def evaluate_real_indexes(
                 finally:
                     await cur.execute("RESET statement_timeout")
                     if hint_block:
+                        await cur.execute("RESET pg_hint_plan.enable_hint")
                         await cur.execute("RESET pg_hint_plan.debug_print")
                         await cur.execute("RESET pg_hint_plan.message_level")
                     for idx_name in created_names:
@@ -669,15 +681,17 @@ def validate_readonly_select(sql: str) -> str:
     return clean
 
 
+def _is_exact_integer(v: Any) -> bool:
+    return type(v) is int or (isinstance(v, Decimal) and v.is_finite() and v == v.to_integral_value())
+
+
 def _normalize_cell(v: Any) -> tuple[int, Any]:
     """Normalize a DB cell for type-tolerant sorting (preserving exact integers)."""
     if v is None:
         return (0, "")
     if isinstance(v, bool):
         return (1, int(v))
-    if isinstance(v, int):
-        return (2, v)
-    if isinstance(v, Decimal) and v == int(v):
+    if _is_exact_integer(v):
         return (2, int(v))
     if isinstance(v, (float, Decimal)):
         fv = float(v)
@@ -685,8 +699,8 @@ def _normalize_cell(v: Any) -> tuple[int, Any]:
             return (3, "NaN")
         return (2, round(fv, 6))
     if isinstance(v, (datetime, date)):
-        return (4, v.isoformat())
-    return (5, str(v))
+        v = v.isoformat()
+    return (4, str(v))
 
 
 def serialize_result_rows(rows: list[tuple[Any, ...]]) -> list[list[Any]]:
@@ -715,17 +729,13 @@ def _cells_equal(a: Any, b: Any, float_tol: float = 1e-6) -> bool:
         return a is None and b is None
     if isinstance(a, bool) or isinstance(b, bool):
         return bool(a) == bool(b) and type(a) is type(b)
-    # Exact equality for integers & integral Decimals (never apply relative float tolerance to COUNT/BIGINT!)
-    a_int = a if isinstance(a, int) else (int(a) if isinstance(a, Decimal) and a == int(a) else None)
-    b_int = b if isinstance(b, int) else (int(b) if isinstance(b, Decimal) and b == int(b) else None)
-    if a_int is not None and b_int is not None:
-        return a_int == b_int
+    # The original result determines precision. A rewrite cannot opt a COUNT
+    # into relative tolerance by casting it to float, numeric or text.
+    if _is_exact_integer(a):
+        return a == b
     if isinstance(a, (int, float, Decimal)) and isinstance(b, (int, float, Decimal)):
         fa, fb = float(a), float(b)
-        if math.isnan(fa) and math.isnan(fb):
-            return True
-        scale = max(1.0, abs(fa), abs(fb))
-        return abs(fa - fb) <= float_tol * scale
+        return (math.isnan(fa) and math.isnan(fb)) or math.isclose(fa, fb, rel_tol=float_tol, abs_tol=float_tol)
     if isinstance(a, (datetime, date)):
         a = a.isoformat()
     if isinstance(b, (datetime, date)):
@@ -776,7 +786,7 @@ async def _fetch_query_rows(
     clean_sql: str,
     timeout_ms: int,
     max_rows: int = 100_000,
-) -> list[list[Any]]:
+) -> list[tuple[Any, ...]]:
     async_pool = await pool.pool_connect()
     async with async_pool.connection() as conn:
         async with conn.cursor() as cur:
@@ -787,7 +797,9 @@ async def _fetch_query_rows(
                 rows = await cur.fetchmany(max_rows + 1)
                 if len(rows) > max_rows:
                     raise ValueError(f"Result set exceeded {max_rows} rows limit for equivalence checking.")
-                return serialize_result_rows(rows)
+                # Keep PostgreSQL numerics as Decimal through the comparison.
+                # Converting them to JSON floats here can round a fraction to an integer.
+                return rows
             finally:
                 await cur.execute("ROLLBACK")
 
@@ -796,7 +808,7 @@ async def evaluate_sql_rewrite(
     pool: DbConnPool,
     rewritten_sql: str,
     original_sql: str | None = None,
-    expected_rows: list[list[Any]] | None = None,
+    expected_rows: list[list[Any]] | list[tuple[Any, ...]] | None = None,
     check_order: bool = False,
     warmup_runs: int = 1,
     timed_runs: int = 1,

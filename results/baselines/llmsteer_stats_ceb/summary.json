@@ -1,0 +1,70 @@
+{
+  "run_id": "llmsteer_stats_ceb",
+  "git_commit": "18c2c96d2e8591ac05e619631448ae10641769b5",
+  "benchmark": "stats_ceb",
+  "method_id": "llmsteer_baseline",
+  "cv_protocol": "leakage_free_nested_arm_selection_kfold",
+  "embed_model": "gemini-embedding-001",
+  "alt_arm_index": 25,
+  "alt_arm_label": "no_mergejoin,no_nestloop,no_seqscan",
+  "fold_alt_arms": [
+    {
+      "fold": 0,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 1,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 2,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 3,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 4,
+      "arm_index": 21,
+      "arm_label": "no_mergejoin,no_nestloop"
+    },
+    {
+      "fold": 5,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 6,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 7,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    },
+    {
+      "fold": 8,
+      "arm_index": 21,
+      "arm_label": "no_mergejoin,no_nestloop"
+    },
+    {
+      "fold": 9,
+      "arm_index": 25,
+      "arm_label": "no_mergejoin,no_nestloop,no_seqscan"
+    }
+  ],
+  "query_count": 146,
+  "pg_default_total_s": 559.919,
+  "llmsteer_total_s": 520.617,
+  "binary_optimal_total_s": 485.633,
+  "accuracy": 0.6233,
+  "precision": 0.5217,
+  "recall": 0.6207,
+  "auroc": 0.641
+}

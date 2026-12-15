@@ -1,0 +1,91 @@
+{
+  "status": "RETROSPECTIVE",
+  "date": "2026-12-15",
+  "description": "Additional v4 inputs and baseline outputs. Values are LF-normalized SHA-256 and JSONL row count. The original JOB classifier and shared v1 inputs remain pinned in verify_ci_gate.py.",
+  "files": {
+    "archive/results/v1/llmsteer_job_v1/summary.json": [
+      "BE2C85B0739A36F4249F530A5DF39B6EEA085B6D5B9C0EC6CE2F1BD5BE11FD4C",
+      null
+    ],
+    "contracts/measurement_contract.yaml": [
+      "FC576A86F4E6A28DF62FAFAF15E58612F376AEFAD29DDD3E7147DD3B8EF1B62A",
+      null
+    ],
+    "results/baselines/bao_oracle_job/summary.json": [
+      "06C5A2A599DF53A383F0E1580D5F89B9CC3A60933C163D9072DFADE7B26DBCCA",
+      null
+    ],
+    "results/baselines/bao_oracle_stats_ceb/arm_latencies.jsonl": [
+      "74F8D95512AA8186A0345908ED7F94F9801F464D02FD095EEB0791ED7DD383B9",
+      7154
+    ],
+    "results/baselines/bao_oracle_stats_ceb/queries.jsonl": [
+      "7CF8155B2A45CA3C104B4CC0EB40614519674B5609C8DCB7D90A60AAB1306EFF",
+      146
+    ],
+    "results/baselines/dta_stats_ceb/queries.jsonl": [
+      "05DCE42569FC26CF289213E6F60BB56F82A643CDB8C77A0B178C98B641FCF59D",
+      146
+    ],
+    "results/baselines/dta_tpch/queries.jsonl": [
+      "3A1CF1AD07B812E90D851B05CE02DFC3B74B2A7EF2F8E61808BCB1AB82768E4E",
+      22
+    ],
+    "results/baselines/llmsteer_job/queries.jsonl": [
+      "2A31795A87DCA046B4D62F5D0E4EED59F870F8A7A1DC2AB8F52E099C46764BF7",
+      113
+    ],
+    "results/baselines/llmsteer_job/summary.json": [
+      "91D11294FAC074623BC54A6A9D5F39FC995D0E0D0BE980B5F0D6CFCEA74EAD56",
+      null
+    ],
+    "results/baselines/llmsteer_stats_ceb/queries.jsonl": [
+      "12EAA48DD9A1BC6A2902EB660B33C8E337927DD80368B9E5ADCCF0CD3196C86D",
+      146
+    ],
+    "results/baselines/llmsteer_stats_ceb/summary.json": [
+      "7B1DEA5AC50D955B8196A6BFE53DC3A20F92E1FBD18A241263547ABA6FA8BF03",
+      null
+    ],
+    "results/baselines/pg_default_job/summary.json": [
+      "D58B16D0A173C3985551E4CCAD5B26AE3AFD7B5381E75FE64454B354D804B9E3",
+      null
+    ],
+    "results/baselines/pg_default_stats_ceb/queries.jsonl": [
+      "5AA172F62AABFA2052CEFE8D212807FCBF2BC861D78D98093A2A734DC9A6AA26",
+      146
+    ],
+    "results/baselines/pg_default_tpch/summary.json": [
+      "767EF652922A74796897771A5A940D4899E39D905A1A4F9C519AF74C24F5DCC6",
+      null
+    ],
+    "results/baselines/pg_dp_job/queries.jsonl": [
+      "158E925547983A57C132852AE304CAC80B1983106EECA5FDC94212937A8C9A62",
+      113
+    ],
+    "results/baselines/pg_dp_stats_ceb/queries.jsonl": [
+      "BEA538E2D90DBBA5F1D254DFA0AAE47057D62267DA032CB7F3A5A5195A89E2C4",
+      146
+    ],
+    "results/baselines/random_hints_job_k20/queries.jsonl": [
+      "F645F1E7E658F3E245AAD215BE5325BD971A2DCC540816013AD57347BC801B65",
+      1733
+    ],
+    "results/baselines/random_hints_stats_ceb_k20/queries.jsonl": [
+      "5646A0FB88EB4ABDF3E7BDBAA240D6364F0CC049AC713C73968E7C486E00EE01",
+      2406
+    ],
+    "results/baselines/rule_rewriter_job/queries.jsonl": [
+      "7372701847BF9E1500094187587C255E682AF823D868C88B4A3F870FA00A30E6",
+      113
+    ],
+    "results/baselines/rule_rewriter_stats_ceb/queries.jsonl": [
+      "5F8A6B300B852BD52CC8D3AC22B0CCB6AFA11FCDC66433DB2C2F990939AF6399",
+      146
+    ],
+    "results/baselines/rule_rewriter_tpch/queries.jsonl": [
+      "B17D51C7512682C1EDCA6DA77605F1A63D0FFE69D3C8A404E2220C416CDD28A8",
+      22
+    ]
+  }
+}

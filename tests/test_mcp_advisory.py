@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -26,6 +27,59 @@ from postgres_mcp.sql import DbConnPool
 from postgres_mcp.sql import SqlDriver
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# The CI entry point runs this file directly, outside the installed package.
+sys.path.insert(0, str(ROOT))
+from scripts.run_experiment import extract_json_proposal
+
+
+def test_proposal_boundaries() -> None:
+    indexes = [
+        {"table": "orders", "columns": ["o_orderkey"]},
+        {"table": "lineitem", "columns": ["l_orderkey"]},
+    ]
+    for phase in ("B", "C"):
+        proposal = {"indexes": indexes, "rationale": 'use both } and "quoted" keys'}
+        if phase == "C":
+            proposal["hints"] = "HashJoin(o l)"
+        raw = json.dumps(proposal)
+        first = json.dumps(indexes[0])
+        assert extract_json_proposal(first, phase)["indexes"] == indexes[:1]
+        for reply in (raw, f"```json\n{raw}\n```", f"Proposal: {raw}.", f"{first}\n{raw}"):
+            parsed = extract_json_proposal(reply, phase)
+            assert parsed is not None and all(parsed[k] == v for k, v in proposal.items())
+
+        # A partial response must trigger the runner's retry, even after a complete child object.
+        for end in range(len(raw)):
+            assert extract_json_proposal(raw[:end], phase) is None, (phase, end)
+        for reply in (
+            f"Proposal: {raw[:-1]}",
+            f"```json\n{raw[:-1]}\n```",
+            f"{first}\n{raw[:-1]}",
+            f"```json\n{first}\n```\n```json\n{raw[:-1]}",
+            json.dumps(indexes),
+        ):
+            assert extract_json_proposal(reply, phase) is None
+    assert extract_json_proposal('{"hints":"SeqScan(t)"}', "A")["hints"] == "SeqScan(t)"
+    sql = "SELECT '{a,b}'::text[]"
+    assert extract_json_proposal(f"```sql\n{sql}\n```", "D")["sql"] == sql
+    assert extract_json_proposal(json.dumps({"sql": sql}), "D")["sql"] == sql
+    quoted = f"Original query:\n```sql\n{sql}\n```\nMy proposed rewrite follows.\n"
+    rewrite = {"action_type": "rewrite", "sql": "SELECT ARRAY['a','b']", "rationale": "Use an array constructor."}
+    assert extract_json_proposal(quoted + json.dumps(rewrite), "D") == rewrite
+    assert extract_json_proposal(quoted + json.dumps(rewrite)[:-1], "D") is None
+    print("[PASS] Complete and truncated multi-index proposals")
+
+
+def test_integer_rewrite_results() -> None:
+    for expected in (100_000_000, Decimal("100000000.00")):
+        for actual in (100_000_000.0, Decimal("100000000"), 100_000_000):
+            assert compare_result_sets([[expected]], [[actual]])[0]
+        for actual in (100_000_050.0, 100_000_000.5, Decimal("100000000.000000001"), "100000000"):
+            assert not compare_result_sets([[expected]], [[actual]])[0], (expected, actual)
+    assert not compare_result_sets([[2**53 + 1]], [[float(2**53)]])[0]
+    assert compare_result_sets([[3.1415926]], [[Decimal("3.1415927")]])[0]
+    print("[PASS] Exact integer results across numeric types")
 
 
 def test_unit_helpers() -> None:
@@ -245,6 +299,8 @@ if __name__ == "__main__":
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     test_unit_helpers()
+    test_proposal_boundaries()
+    test_integer_rewrite_results()
     if "--unit-only" not in sys.argv:
         asyncio.run(test_live_imdb_tools())
     print("ALL MCP ADVISORY TESTS PASSED")

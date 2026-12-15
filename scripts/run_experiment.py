@@ -25,14 +25,18 @@ import time
 from collections import defaultdict
 from datetime import datetime
 from datetime import timezone
+from functools import cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from mcp import ClientSession
 from mcp import StdioServerParameters
 from mcp.client.stdio import stdio_client
 from openai import AsyncOpenAI
+
+from postgres_mcp.advisory.ground_truth import valid_ground_truth
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCHMARKS = ROOT / "benchmarks"
@@ -103,6 +107,17 @@ PHASE_TOOLS = {
     "C": {"get_table_stats", "explain_with_hints", "explain_query"},
     "D": {"get_table_stats", "explain_query"},
 }
+
+
+@cache
+def code_sha256() -> str:
+    """Capture the runner and MCP sources even when HEAD has uncommitted changes."""
+    digest = hashlib.sha256()
+    files = [Path(__file__).resolve(), *(ROOT / "src/postgres_mcp").rglob("*.py")]
+    for path in sorted(files, key=lambda p: p.relative_to(ROOT).as_posix()):
+        digest.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return digest.hexdigest()
 
 
 def git_commit() -> str:
@@ -204,47 +219,35 @@ def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
 def extract_json_proposal(text: str | None, phase: str) -> dict[str, Any] | None:
     if not text:
         return None
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            norm = _normalize_proposal(json.loads(stripped, strict=False), phase)
-            if norm is not None:
-                return norm
-        except json.JSONDecodeError:
-            pass
-    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
-    for raw in reversed(fenced):
-        try:
-            norm = _normalize_proposal(json.loads(raw, strict=False), phase)
-            if norm is not None:
-                return norm
-        except json.JSONDecodeError:
-            continue
-    # Scan top-level JSON objects left-to-right, advancing past decoded parents so nested index dicts never shadow them.
+    # Decode whole containers, including arrays, so an index inside one cannot
+    # be mistaken for a standalone proposal. Prefer an explicit JSON fence.
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?)(?:```|\Z)", text, flags=re.DOTALL | re.IGNORECASE)
+    source = fenced[-1] if fenced else text
+    if phase == "D" and not fenced and not text.lstrip().startswith("{"):
+        # A quoted query can contain braces. Only fall back to SQL if there
+        # is no JSON proposal outside the code blocks, even a truncated one.
+        parts = re.split(r"```sql\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        source = "\n".join(parts[::2])
+        if "{" not in source:
+            for sql in reversed(parts[1::2]):
+                if re.match(r"^(?:WITH|SELECT)\b", sql, flags=re.IGNORECASE):
+                    return {"action_type": "rewrite", "sql": sql, "rationale": "(extracted from sql fence)"}
     dec = json.JSONDecoder(strict=False)
-    top_level: list[dict[str, Any]] = []
-    pos = 0
-    while True:
-        idx = text.find("{", pos)
-        if idx < 0:
-            break
+    proposal = None
+    end = 0
+    for match in re.finditer(r"\{|\[(?=\s*[\[{])", source):
+        if match.start() < end:
+            continue
         try:
-            parsed, end = dec.raw_decode(text, idx)
-            norm = _normalize_proposal(parsed, phase)
-            if norm is not None:
-                top_level.append(norm)
-            pos = end
+            parsed, end = dec.raw_decode(source, match.start())
         except json.JSONDecodeError:
-            pos = idx + 1
-    if top_level:
-        return top_level[-1]
-    if phase == "D":
-        sql_fenced = re.findall(r"```sql\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-        for raw_sql in reversed(sql_fenced):
-            s = raw_sql.strip()
-            if re.match(r"^(?:WITH|SELECT)\b", s, flags=re.IGNORECASE):
-                return {"action_type": "rewrite", "sql": s, "rationale": "(extracted from sql fence)"}
-    return None
+            # Retrying from the next brace can silently salvage a child of a
+            # truncated response. Ask run_query for a fresh JSON reply instead.
+            return None
+        norm = _normalize_proposal(parsed, phase)
+        if norm is not None:
+            proposal = norm
+    return proposal
 
 
 def canonical_action_key(phase: str, proposal: dict[str, Any]) -> str | None:
@@ -263,7 +266,7 @@ def canonical_action_key(phase: str, proposal: dict[str, Any]) -> str | None:
             return None
         return json.dumps({"indexes": idxs, "hints": h}, sort_keys=True)
     if phase == "D":
-        s = re.sub(r"\s+", " ", str(proposal.get("sql", "")).strip().rstrip(";"))
+        s = str(proposal.get("sql", "")).strip().rstrip(";")
         return s or None
     return None
 
@@ -305,7 +308,16 @@ async def call_mcp(session: ClientSession, db_lock: asyncio.Lock, name: str, arg
     else:
         res = await session.call_tool(name, arguments=arguments)
     parts = [getattr(c, "text", str(c)) for c in res.content]
-    return "\n".join(parts)
+    text = "\n".join(parts)
+    if getattr(res, "isError", False) or text.startswith("Error:"):
+        # Invalid SQL is useful proposal feedback. Service outages invalidate the round.
+        if any(reason in text.lower() for reason in (
+            "connection attempt failed", "connection refused", "connection is closed",
+            "server closed the connection", "pool timeout", "couldn't get a connection",
+            "eval_database_uri", "unknown tool", "permission denied for database",
+        )):
+            raise ConnectionError(f"MCP {name} unavailable: {text[:250]}")
+    return text
 
 
 async def call_llm_with_retry(client: AsyncOpenAI, req: dict[str, Any], max_retries: int = 5) -> Any:
@@ -314,7 +326,8 @@ async def call_llm_with_retry(client: AsyncOpenAI, req: dict[str, Any], max_retr
         try:
             return await client.chat.completions.create(**req)
         except Exception as exc:
-            if attempt >= max_retries:
+            status = getattr(exc, "status_code", None)
+            if status in (400, 401, 403, 404, 422) or attempt >= max_retries:
                 raise
             await asyncio.sleep(min(delay, 30.0))
             delay *= 2.0
@@ -480,9 +493,8 @@ async def evaluate_proposal(
             res = {"proposed_action": action_obj, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "feedback": f"Phase-1 HypoPG+hints error: {raw_p1[:250]}"}
             action_cache[key] = res
             return res
-        # Still materialize even if cost_drop < 5% ONLY when hints explicitly force a plan PostgreSQL over-estimates (allow >= -20% cost so hints can override bad PG cost estimates, OR require HypoPG index used in plan_text!)
-        plan1 = str(d1.get("plan_text", ""))
-        uses_hypo = "<hypo" in plan1.lower() or "hypo_tmp_" in plan1.lower() or "index" in plan1.lower()
+        # Only a scan of a proposed HypoPG index can bypass the joint cost filter.
+        uses_hypo = bool(d1.get("used_hypothetical_indexes"))
         cost_drop = ((base_cost - p1_cost) / base_cost) if (base_cost and p1_cost and base_cost > 0) else 0.0
         if cost_drop < 0.05 and not uses_hypo:
             res = {"proposed_action": action_obj, "action_valid": True, "estimated_cost": p1_cost, "execution_latency_ms": None, "timed_out": False, "feedback": f"Filtered in Phase 1 (index unused and cost drop {cost_drop*100:.1f}% < 5%)."}
@@ -566,6 +578,27 @@ async def evaluate_proposal(
     return res
 
 
+def history_line(row: dict[str, Any]) -> str:
+    return (
+        f"- Round {row['round_index']}: action={json.dumps(row['proposed_action'])[:300]} | valid={row['action_valid']} | "
+        f"latency_ms={row['execution_latency_ms']} | feedback={row['feedback'][:200]}"
+    )
+
+
+def append_record(out_fh: Any, row: dict[str, Any]) -> None:
+    out_fh.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+    out_fh.flush()
+    os.fsync(out_fh.fileno())
+
+
+def baseline_timeout(response: str) -> bool:
+    if parse_execution_time_ms(response) is not None:
+        return False
+    if "statement timeout" in response.lower():
+        return True
+    raise RuntimeError(f"Unusable baseline EXPLAIN ANALYZE response: {response[:250]}")
+
+
 async def run_query(
     qid: str,
     sql: str,
@@ -580,6 +613,7 @@ async def run_query(
     run_id: str,
     commit: str,
     gt_entry: dict[str, Any] | None,
+    config_hash: str,
 ) -> None:
     phase = args.phase
     system_prompt = PHASE_PROMPTS[phase]
@@ -600,30 +634,27 @@ async def run_query(
         base_ms = float(r0["execution_latency_ms"])
         base_cost = r0.get("estimated_cost")
         base_timed_out = bool(r0.get("timed_out"))
-        # Re-fetch estimated plan text cleanly (cheap ~1ms EXPLAIN without ANALYZE) for LLM context on mid-query resume
-        base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
-        base_plan_hash = r0.get("plan_hash") or structural_plan_hash(base_plan)
+        base_plan = r0["plan_text"]
+        base_plan_hash = r0["plan_hash"]
     else:
-        raw_w = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
-        if "statement timeout" in raw_w.lower() or "canceling statement" in raw_w.lower():
-            base_timed_out = True
+        raw = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
+        if not baseline_timeout(raw):
+            raw = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
+        base_timed_out = baseline_timeout(raw)
+        if base_timed_out:
             base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
             base_ms = float(args.timeout_s * 1000)
         else:
-            base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": True}, serialize=True)
-            parsed = parse_execution_time_ms(base_plan)
-            if parsed is None:
-                base_timed_out = True
-                base_plan = await call_mcp(session, db_lock, "explain_query", {"sql": sql, "analyze": False}, serialize=False)
-                base_ms = float(args.timeout_s * 1000)
-            else:
-                base_timed_out = False
-                base_ms = parsed
+            base_plan = raw
+            base_ms = parse_execution_time_ms(raw)
         base_cost = parse_root_cost(base_plan)
+        if base_cost is None or base_ms is None:
+            raise RuntimeError(f"Missing baseline plan or time for {qid}: {base_plan[:250]}")
         base_plan_hash = structural_plan_hash(base_plan)
         r0 = {
             "run_id": run_id,
             "git_commit": commit,
+            "code_sha256": code_sha256(),
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "benchmark": args.benchmark,
             "phase": phase,
@@ -632,6 +663,9 @@ async def run_query(
             "model": args.model,
             "seed": args.seed,
             "round_index": 0,
+            "config_hash": config_hash,
+            "settings": {k: getattr(args, k) for k in ("fixed_rounds", "temperature", "max_tokens", "timeout_s", "skip_fast_ms", "concurrency")},
+            "plan_text": base_plan,
             "proposed_action": None,
             "action_valid": True,
             "estimated_cost": base_cost,
@@ -648,8 +682,7 @@ async def run_query(
             "llm_wall_time_ms": 0.0,
         }
         async with file_lock:
-            out_fh.write(json.dumps(r0) + "\n")
-            out_fh.flush()
+            append_record(out_fh, r0)
 
         if args.skip_fast_ms > 0 and not base_timed_out and base_ms <= args.skip_fast_ms:
             print(f"  [SKIP<={args.skip_fast_ms:.0f}ms] {qid:6s} | base={base_ms:8.1f} ms")
@@ -678,10 +711,12 @@ async def run_query(
         if prev.get("action_valid") and not prev.get("timed_out") and p_lat is not None and float(p_lat) < best_ms * 0.98:
             best_ms = float(p_lat)
             best_action = prev.get("proposed_action")
-        history.append(
-            f"- Round {ri}: action={json.dumps(prev.get('proposed_action'))} | valid={prev.get('action_valid')} | "
-            f"latency_ms={p_lat} | feedback={prev.get('feedback')}"
-        )
+        history.append(history_line(prev))
+        if prev.get("plan_text"):
+            last_plan = prev["plan_text"]
+        if prev.get("action_key"):
+            action_cache.setdefault(prev["action_key"], prev)
+        stats_cache.update(prev.get("new_stats", {}))
         cum_calls = int(prev.get("llm_calls") or cum_calls)
         cum_in = int(prev.get("prompt_tokens") or cum_in)
         cum_out = int(prev.get("completion_tokens") or cum_out)
@@ -712,7 +747,7 @@ async def run_query(
         tool_calls_used = 0
         tools_called: list[str] = []
         final_text: str | None = None
-        api_err: str | None = None
+        new_stats: dict[str, str] = {}
 
         try:
             while True:
@@ -774,8 +809,7 @@ async def run_query(
                         if resp2.usage:
                             cum_in += int(resp2.usage.prompt_tokens or 0)
                             cum_out += int(resp2.usage.completion_tokens or 0)
-                        c2 = resp2.choices[0].message.content or ""
-                        final_text = c2 if extract_json_proposal(c2, phase) is not None else (c2 or reasoning_txt)
+                        final_text = resp2.choices[0].message.content or ""
                     break
 
                 messages.append({
@@ -800,7 +834,8 @@ async def run_query(
                                 else:
                                     raw_st = await call_mcp(session, db_lock, tname, {"tables": tbls}, serialize=False)
                                     tool_out = _compact_table_stats(raw_st, sql_idents)
-                                    stats_cache[ckey] = tool_out
+                                    if not tool_out.startswith("Error:"):
+                                        stats_cache[ckey] = new_stats[ckey] = tool_out
                             elif tname in ("explain_query", "explain_with_hints"):
                                 t_args["analyze"] = False
                                 if phase != "D":
@@ -808,33 +843,33 @@ async def run_query(
                                 tool_out = await call_mcp(session, db_lock, tname, t_args, serialize=False)
                             else:
                                 tool_out = f"Tool '{tname}' is not enabled in Phase {phase}."
+                        except ConnectionError:
+                            raise
                         except Exception as exc:
                             tool_out = f"Tool error: {exc}"
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_out[:5500]})
                 if tool_calls_used >= 2:
                     messages.append({"role": "user", "content": "Tool budget exhausted. Output ONLY your final ```json ... ``` proposal now."})
         except Exception as exc:
-            api_err = f"LLM API error: {exc}"
+            raise RuntimeError(f"{qid} round {r} failed. Resume to retry this round.") from exc
 
         # Dynamic timeout cap for fast abort of bad plans/rewrites
         eval_to = args.timeout_s
         if phase in ("A", "C", "D") and not base_timed_out:
             eval_to = min(args.timeout_s, max(15, math.ceil(2.5 * best_ms / 1000.0)))
 
-        if api_err:
-            eval_out = {"proposed_action": None, "action_valid": False, "estimated_cost": None, "execution_latency_ms": None, "timed_out": False, "plan_hash": None, "feedback": api_err}
-            proposal = None
-        else:
-            proposal = extract_json_proposal(final_text, phase)
-            eval_out = await evaluate_proposal(
-                session, db_lock, phase, sql, base_ms, base_cost, base_plan_hash,
-                proposal, eval_to, action_cache, plan_hash_cache, gt_entry,
-            )
+        proposal = extract_json_proposal(final_text, phase)
+        eval_out = await evaluate_proposal(
+            session, db_lock, phase, sql, base_ms, base_cost, base_plan_hash,
+            proposal, eval_to, action_cache, plan_hash_cache, gt_entry,
+        )
 
         if eval_out.get("plan_text"):
             last_plan = eval_out["plan_text"]
 
         exec_ms = eval_out["execution_latency_ms"]
+        if eval_out.get("plan_hash") and exec_ms is not None and not eval_out["timed_out"]:
+            plan_hash_cache.setdefault(eval_out["plan_hash"], float(exec_ms))
         if eval_out["action_valid"] and not eval_out["timed_out"] and exec_ms is not None and exec_ms < best_ms * 0.98:
             best_ms = exec_ms
             best_action = eval_out["proposed_action"]
@@ -842,6 +877,7 @@ async def run_query(
         rec = {
             "run_id": run_id,
             "git_commit": commit,
+            "code_sha256": code_sha256(),
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "benchmark": args.benchmark,
             "phase": phase,
@@ -850,6 +886,9 @@ async def run_query(
             "model": args.model,
             "seed": args.seed,
             "round_index": r,
+            "action_key": canonical_action_key(phase, proposal) if proposal else None,
+            "plan_text": eval_out.get("plan_text"),
+            "new_stats": new_stats,
             "proposed_action": eval_out["proposed_action"],
             "action_valid": eval_out["action_valid"],
             "estimated_cost": eval_out["estimated_cost"],
@@ -866,16 +905,105 @@ async def run_query(
             "llm_wall_time_ms": round(cum_wall, 2),
         }
         async with file_lock:
-            out_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            out_fh.flush()
-
-        history.append(
-            f"- Round {r}: action={json.dumps(eval_out['proposed_action'])[:300]} | valid={eval_out['action_valid']} | "
-            f"latency_ms={exec_ms} | feedback={eval_out['feedback'][:200]}"
-        )
+            append_record(out_fh, rec)
+        history.append(history_line(rec))
 
     speedup = base_ms / best_ms if best_ms > 0 else 1.0
     print(f"  [DONE] {qid:6s} | base={base_ms:8.1f} ms -> best={best_ms:8.1f} ms ({speedup:5.2f}x) | calls={cum_calls} tok={cum_in+cum_out:,}")
+
+
+def read_checkpoint(path: Path, run_id: str, config_hash: str, queries: set[str], args: argparse.Namespace,
+                    *, repair_tail: bool = False) -> dict[str, list[dict[str, Any]]]:
+    """Validate before appending. Only an unterminated last record is recoverable."""
+    by_query: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if not path.exists():
+        return by_query
+    raw = path.read_bytes()
+    valid_bytes = len(raw)
+    for line_no, line in enumerate(raw.split(b"\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if raw.endswith(b"\n") or line_no != raw.count(b"\n") + 1:
+                raise ValueError(f"{path}:{line_no}: corrupt record before end of file") from exc
+            valid_bytes -= len(line)
+            break
+        qid = row.get("query_id")
+        if qid not in queries or row.get("round_index") != len(by_query[qid]) or row["round_index"] > args.fixed_rounds:
+            raise ValueError(f"{path}:{line_no}: unexpected query, duplicate or missing round for {qid}")
+        if (row.get("run_id"), row.get("benchmark"), row.get("phase"), row.get("model"), row.get("seed")) != (
+            run_id, args.benchmark, args.phase, args.model, args.seed
+        ):
+            raise ValueError(f"{path}:{line_no}: run identity mismatch. Use a separate --run-id.")
+        if not by_query[qid] and (row.get("config_hash") != config_hash or not row.get("plan_text")):
+            raise ValueError(f"{path}:{line_no}: settings, SQL, cache or checkpoint format changed. Use a separate --run-id.")
+        by_query[qid].append(row)
+
+    if raw and not raw.endswith(b"\n"):
+        if not repair_tail:
+            print(f"[CHECK] {path}: interrupted final line, recoverable on resume")
+        elif valid_bytes == len(raw):
+            with path.open("ab") as fh:
+                fh.write(b"\n")
+        else:
+            backup = path.with_suffix(f".{time.time_ns()}.partial")
+            backup.write_bytes(raw[valid_bytes:])
+            with path.open("r+b") as fh:
+                fh.truncate(valid_bytes)
+            print(f"[RESUME] Saved incomplete last record to {backup}")
+    return by_query
+
+
+def prepare_run(args: argparse.Namespace, *, repair_tail: bool = False):
+    if min(args.fixed_rounds, args.concurrency, args.timeout_s, args.max_tokens) < 1:
+        raise ValueError("Rounds, concurrency, timeout and token budget must be positive.")
+    if args.phase in ("B", "C") and args.benchmark == "job":
+        raise ValueError("JOB has no evaluation clone for indexes.")
+    qdir = BENCHMARKS / args.benchmark / "queries"
+    queries = {p.stem: p.read_text(encoding="utf-8") for p in sorted(qdir.glob("*.sql"))}
+    want = set(args.queries) if args.queries is not None else set(queries)
+    if not want or not want <= queries.keys():
+        raise ValueError(f"Empty workload or unknown queries: {sorted(want - queries.keys())}")
+    gt_data: dict[str, Any] = {}
+    if args.phase == "D":
+        gt_path = GT_DIR / f"{args.benchmark}.json"
+        if not gt_path.exists():
+            raise FileNotFoundError(f"Missing {gt_path}. Run scripts/setup/setup_eval_and_ground_truth.py first.")
+        gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
+        for qid in want:
+            if not valid_ground_truth(gt_data.get(qid), queries[qid]):
+                raise ValueError(f"Missing or invalid ground truth for {qid} in {gt_path}")
+
+    model_slug = re.sub(r"[^a-zA-Z0-9]+", "_", args.model).strip("_").lower()
+    seed_suffix = "" if args.seed == 42 else f"_seed{args.seed}"
+    run_id = args.run_id or f"{model_slug}_{args.benchmark}_phase{args.phase}_{PHASE_NAMES[args.phase]}_k{args.fixed_rounds}{seed_suffix}"
+    if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*", run_id):
+        raise ValueError("Use a single directory name for --run-id.")
+    out_path = OUT_ROOT / run_id / "queries.jsonl"
+    settings = {k: getattr(args, k) for k in (
+        "benchmark", "phase", "model", "seed", "fixed_rounds", "temperature",
+        "max_tokens", "timeout_s", "skip_fast_ms", "concurrency",
+    )}
+    config = dict(settings, format_version=1, prompt=PHASE_PROMPTS[args.phase], schema=PHASE_JSON_SCHEMAS[args.phase],
+                  sql=queries, ground_truth=gt_data, endpoint=args.base_url)
+    config_hash = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    if out_path.exists() and not (args.overwrite or args.resume):
+        raise FileExistsError(f"{out_path} exists. Pass --resume to continue or --overwrite to restart.")
+    existing = read_checkpoint(out_path, run_id, config_hash, set(queries), args, repair_tail=repair_tail) if args.resume else {}
+    pending = []
+    for qid, sql in queries.items():
+        if qid not in want:
+            continue
+        prior = existing.get(qid, [])
+        if prior and (prior[-1]["round_index"] == args.fixed_rounds or (
+            args.skip_fast_ms > 0 and not prior[0]["timed_out"] and prior[0]["execution_latency_ms"] <= args.skip_fast_ms
+        )):
+            continue
+        pending.append((qid, sql))
+    print(f"[PLAN] {run_id}: {len(pending)}/{len(want)} queries pending")
+    return run_id, out_path, pending, existing, gt_data, config_hash
 
 
 async def async_main(args: argparse.Namespace) -> None:
@@ -893,42 +1021,22 @@ async def async_main(args: argparse.Namespace) -> None:
     if args.phase in ("B", "C") and not eval_db:
         raise ValueError(f"Phase {args.phase} ({PHASE_NAMES[args.phase]}) requires an *_eval clone database; none configured for '{args.benchmark}'.")
 
-    qdir = BENCHMARKS / args.benchmark / "queries"
-    all_queries = [(p.stem, p.read_text(encoding="utf-8")) for p in sorted(qdir.glob("*.sql"))]
-    if args.queries:
-        want = set(args.queries)
-        all_queries = [(q, s) for q, s in all_queries if q in want]
-
-    gt_data: dict[str, Any] = {}
-    if args.phase == "D":
-        gt_path = GT_DIR / f"{args.benchmark}.json"
-        if not gt_path.exists():
-            raise FileNotFoundError(f"Missing ground truth cache: {gt_path}. Run scripts/setup/setup_eval_and_ground_truth.py first.")
-        gt_data = json.loads(gt_path.read_text(encoding="utf-8"))
-
-    model_slug = re.sub(r"[^a-zA-Z0-9]+", "_", args.model).strip("_").lower()
-    run_id = args.run_id or f"{model_slug}_{args.benchmark}_phase{args.phase}_{PHASE_NAMES[args.phase]}_k{args.fixed_rounds}"
-    out_dir = OUT_ROOT / run_id
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / "queries.jsonl"
-
-    existing_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    if args.resume and out_path.exists():
-        for line in out_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                rec = json.loads(line)
-                existing_by_q[rec["query_id"]].append(rec)
-    elif out_path.exists() and not args.overwrite:
-        raise FileExistsError(f"{out_path} exists. Pass --resume to continue or --overwrite to restart.")
-
+    run_id, out_path, all_queries, existing_by_q, gt_data, config_hash = prepare_run(args, repair_tail=True)
+    if not all_queries:
+        return
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
-    env["DATABASE_URI"] = f"postgresql://{user}:{password}@{host}:{port}/{db_name}"
+    env["PG_MCP_TIMEOUT_SECONDS"] = str(args.timeout_s)
+    uri = f"postgresql://{quote(user, safe='')}:{quote(password, safe='')}@{host}:{port}"
+    env["DATABASE_URI"] = f"{uri}/{db_name}"
     if eval_db:
-        env["EVAL_DATABASE_URI"] = f"postgresql://{user}:{password}@{host}:{port}/{eval_db}"
+        env["EVAL_DATABASE_URI"] = f"{uri}/{eval_db}"
+    else:
+        env.pop("EVAL_DATABASE_URI", None)
 
     server_params = StdioServerParameters(command=sys.executable, args=["-m", "postgres_mcp"], env=env)
     api_key = os.environ.get(args.api_key_env, "ollama")
-    client = AsyncOpenAI(base_url=args.base_url, api_key=api_key, timeout=300.0)
+    client = AsyncOpenAI(base_url=args.base_url, api_key=api_key, timeout=300.0, max_retries=0)
     commit = git_commit()
 
     print(f"=== Run {run_id} | benchmark={args.benchmark} ({len(all_queries)}q) | phase={args.phase} ({PHASE_NAMES[args.phase]}) | K={args.fixed_rounds} | model={args.model} ===")
@@ -938,13 +1046,23 @@ async def async_main(args: argparse.Namespace) -> None:
     sem = asyncio.Semaphore(args.concurrency)
     mode = "a" if (args.resume and out_path.exists()) else "w"
 
-    async with stdio_client(server_params) as (read_stream, write_stream):
+    async with client, stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             if args.phase in ("B", "C"):
                 cln = await call_mcp(session, db_lock, "cleanup_orphan_eval_indexes", {}, serialize=True)
+                if cln.startswith("Error:"):
+                    raise RuntimeError(f"Eval clone cleanup failed: {cln[:250]}")
                 print(f"[STARTUP] Eval clone cleanup: {cln.strip()}")
             mcp_tools = (await session.list_tools()).tools
+            required = PHASE_TOOLS[args.phase] | {"explain_query"}
+            if args.phase in ("B", "C"):
+                required |= {"evaluate_real_indexes"}
+            if args.phase == "D":
+                required |= {"evaluate_sql_rewrite"}
+            missing = required - {t.name for t in mcp_tools}
+            if missing:
+                raise RuntimeError(f"Missing MCP tools: {sorted(missing)}")
             openai_tools = mcp_tools_to_openai(mcp_tools, PHASE_TOOLS[args.phase])
 
             with out_path.open(mode, encoding="utf-8") as out_fh:
@@ -952,7 +1070,7 @@ async def async_main(args: argparse.Namespace) -> None:
                     async with sem:
                         await run_query(
                             qid, sql, existing_by_q.get(qid, []), args, client, session,
-                            openai_tools, db_lock, file_lock, out_fh, run_id, commit, gt_data.get(qid),
+                            openai_tools, db_lock, file_lock, out_fh, run_id, commit, gt_data.get(qid), config_hash,
                         )
 
                 await asyncio.gather(*(_worker(q, s) for q, s in all_queries))
@@ -960,16 +1078,14 @@ async def async_main(args: argparse.Namespace) -> None:
     print(f"=== Finished {run_id} -> {out_path} ===")
 
 
-def main() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(line_buffering=True)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Unified Phase A/B/C/D Resumable MCP Experiment Runner")
     ap.add_argument("--benchmark", required=True, choices=["job", "tpch", "stats_ceb"])
     ap.add_argument("--phase", required=True, choices=["A", "B", "C", "D"])
     ap.add_argument("--model", required=True, help="Model ID (e.g. gemma4:12b, gemma4:26b)")
     ap.add_argument("--fixed-rounds", type=int, default=20)
     ap.add_argument("--skip-fast-ms", type=float, default=50.0)
-    ap.add_argument("--timeout-s", type=int, default=180)
+    ap.add_argument("--timeout-s", type=int)
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--temperature", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=42)
@@ -978,9 +1094,24 @@ def main() -> None:
     ap.add_argument("--api-key-env", default="OLLAMA_API_KEY")
     ap.add_argument("--queries", nargs="*", default=None, help="Optional subset of query IDs")
     ap.add_argument("--run-id", default=None)
-    ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--overwrite", action="store_true")
-    asyncio.run(async_main(ap.parse_args()))
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--resume", action="store_true")
+    mode.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--check-only", action="store_true", help="Validate inputs and resume state offline.")
+    args = ap.parse_args(argv)
+    if args.timeout_s is None:
+        args.timeout_s = 60 if args.benchmark == "stats_ceb" else 180
+    return args
+
+
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args()
+    if args.check_only:
+        prepare_run(args)
+    else:
+        asyncio.run(async_main(args))
 
 
 if __name__ == "__main__":

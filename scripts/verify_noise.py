@@ -185,15 +185,32 @@ def _load_best_actions(jsonl_path: Path) -> tuple[str, str, str, dict[str, dict[
         phase = phase or rec.get("phase", "")
         method_id = method_id or rec.get("method_id", "")
 
+    if not by_q:
+        raise ValueError(f"No completed queries in {jsonl_path}")
     summary: dict[str, dict[str, Any]] = {}
     for qid, rows in sorted(by_q.items()):
         rows.sort(key=lambda x: x.get("round_index", 0))
         r0 = rows[0]
-        if method_id in ("bao_oracle", "dta", "rule_rewriter"):
+        if any((r.get("benchmark"), r.get("phase", ""), r.get("method_id", "")) != (benchmark, phase, method_id)
+               or r.get("round_index") != i for i, r in enumerate(rows)):
+            raise ValueError(f"Mixed run or non-contiguous rounds for {qid}")
+        if phase and "settings" in r0:
+            config = r0["settings"]
+            skipped = not r0["timed_out"] and config["skip_fast_ms"] > 0 and r0["execution_latency_ms"] <= config["skip_fast_ms"]
+            if len(rows) != (1 if skipped else config["fixed_rounds"] + 1):
+                raise ValueError(f"Incomplete input for {qid}. Resume the experiment before verification.")
+        if method_id == "llmsteer_baseline":
+            base_ms = float(r0["pg_default_latency_ms"])
+            best_ms = float(r0["execution_latency_ms"])
+            # Replay every non-default prediction, including original regressions.
+            best_action = r0["proposed_action"] if r0["proposed_action"] != "default" else None
+            base_to = base_ms >= (60000 if benchmark == "stats_ceb" else 180000)
+            best_to = bool(r0.get("timed_out"))
+        elif method_id in ("bao_oracle", "dta", "rule_rewriter"):
             base_ms = float(r0.get("default_latency_ms") or r0["execution_latency_ms"])
             best_ms = float(r0["execution_latency_ms"])
             best_action = r0.get("proposed_action") if best_ms < base_ms * 0.98 else None
-            base_to = base_ms >= 59_999.0 and bool(r0.get("timed_out"))
+            base_to = base_ms >= (60000 if benchmark == "stats_ceb" else 180000)
             best_to = bool(r0.get("timed_out"))
         elif method_id == "pg_dp":
             base_ms = float(r0["execution_latency_ms"])
@@ -246,10 +263,14 @@ def _prepare_opt_execution(kind: str, sql: str, action: Any) -> tuple[str, list[
     if kind == "pg_dp":
         sets = [s.strip() for s in str(action).split(";") if s.strip()]
         return sql, sets, []
-    if kind == "bao_oracle":
+    if kind in ("bao_oracle", "llmsteer_baseline"):
         if str(action) == "default":
             return sql, [], []
-        sets = [f"SET LOCAL enable_{tok.replace('no_', '')} = off" for tok in str(action).split(",") if tok.startswith("no_")]
+        flags = str(action).split(",")
+        allowed = {"no_hashjoin", "no_mergejoin", "no_nestloop", "no_seqscan", "no_indexscan", "no_indexonlyscan"}
+        if not set(flags) <= allowed:
+            raise ValueError(f"Unknown planner arm: {action}")
+        sets = [f"SET LOCAL enable_{tok[3:]} = off" for tok in flags]
         return sql, sets, []
     if kind == "rule_rewriter":
         # Lazy import to avoid circular dependency
@@ -259,7 +280,7 @@ def _prepare_opt_execution(kind: str, sql: str, action: Any) -> tuple[str, list[
         for rname, csql in _rule_rewrite_candidates(sql):
             if rname == str(action):
                 return validate_readonly_select(csql), [], []
-        return sql, [], []
+        raise ValueError(f"Cannot reconstruct rewrite {action}")
     raise ValueError(f"Unsupported run kind: {kind}")
 
 
@@ -267,6 +288,9 @@ def verify_run(args: argparse.Namespace) -> None:
     load_dotenv(ROOT / ".env")
     password = os.environ.get("POSTGRES_PASSWORD", "postgres")
     jsonl_path = Path(args.input).resolve()
+    if args.pairs < 1:
+        raise ValueError("--pairs must be positive")
+    source_hash = hashlib.sha256(jsonl_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     benchmark, kind, run_id, q_summary = _load_best_actions(jsonl_path)
 
     db_map = {"job": "imdb", "tpch": "tpch", "stats_ceb": "stats_ceb"}
@@ -279,6 +303,8 @@ def verify_run(args: argparse.Namespace) -> None:
     qdir = BENCHMARKS / benchmark / "queries"
     sql_by_q = {p.stem: p.read_text(encoding="utf-8") for p in sorted(qdir.glob("*.sql"))}
 
+    if not q_summary.keys() <= sql_by_q.keys() or (args.queries and not set(args.queries) <= q_summary.keys()):
+        raise ValueError("Unknown verification queries or missing SQL files")
     out_dir = OUT_ROOT / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     out_jsonl = out_dir / "paired_ab.jsonl"
@@ -289,6 +315,10 @@ def verify_run(args: argparse.Namespace) -> None:
         for line in out_jsonl.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 r = json.loads(line)
+                if (r.get("source_sha256"), r.get("requested_pairs"), r.get("timeout_ms")) != (source_hash, args.pairs, timeout_ms):
+                    raise ValueError("Verification input or settings changed. Preserve the previous verification separately.")
+                if r["query_id"] in done_rows:
+                    raise ValueError(f"Duplicate verification for {r['query_id']}")
                 done_rows[r["query_id"]] = r
 
     # Select queries to verify: all queries with a candidate winning action (+ optional baseline noise calibration sample)
@@ -302,7 +332,6 @@ def verify_run(args: argparse.Namespace) -> None:
         elif info["base_ms"] > 50.0 and not info["base_to"]:
             unchanged_slow.append(qid)
     if not args.verify_all and args.noise_sample > 0 and unchanged_slow:
-        rng = random.Random(42)
         step = max(1, len(unchanged_slow) // args.noise_sample)
         for qid in unchanged_slow[::step][: args.noise_sample]:
             to_verify.append((qid, False))
@@ -391,13 +420,10 @@ def verify_run(args: argparse.Namespace) -> None:
                     o_cv = round(cv_pct(best_runs), 2)
                     ci_lo, ci_hi = paired_bootstrap_ci(base_runs, best_runs) if action is not None else (1.0, 1.0)
                     speedup = round(b_med / max(o_med, 1e-6), 4)
+                    # A timeout rescue is a separate observation, not an exemption from the contract.
                     noise_sig = (
-                        action is not None
-                        and best_tos == 0
-                        and (
-                            (base_tos > 0 and best_tos == 0)
-                            or (o_med < b_med * 0.95 and (b_med - o_med) > 2.0 * max(b_mad, 0.5) and ci_lo > 1.0)
-                        )
+                        action is not None and best_tos == 0 and len(base_runs) == args.pairs
+                        and o_med < b_med * 0.95 and (b_med - o_med) > 2.0 * max(b_mad, 0.5) and ci_lo > 1.0
                     )
                     rec = {
                         "run_id": run_id,
@@ -405,6 +431,11 @@ def verify_run(args: argparse.Namespace) -> None:
                         "kind": kind,
                         "query_id": qid,
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "source_sha256": source_hash,
+                        "requested_pairs": args.pairs,
+                        "timeout_ms": timeout_ms,
+                        "baseline_timeouts": base_tos,
+                        "candidate_timeouts": best_tos,
                         "has_candidate_action": action is not None,
                         "pairs": len(base_runs),
                         "base_runs_ms": base_runs,
@@ -439,19 +470,22 @@ def verify_run(args: argparse.Namespace) -> None:
                 eval_conn.close()
 
     # Build workload-level summary across ALL queries in run:
-    # - raw_opt_all keeps UNCENSORED verified medians (for unbiased Wilcoxon significance testing!)
+    # - raw_opt_all keeps every measured candidate median, including regressions.
     # - gated_opt_all conservatively reverts noise-rejected queries back to baseline median (reported separately)
     base_all: list[float] = []
     raw_opt_all: list[float] = []
     gated_opt_all: list[float] = []
     cvs: list[float] = []
     claimed_wins = 0
+    rejected_claims = 0
     verified_wins = 0
     for qid, info in sorted(q_summary.items()):
         if info["claimed_improved"]:
             claimed_wins += 1
         vr = done_rows.get(qid)
         if vr:
+            if info["claimed_improved"] and not vr["noise_significant"]:
+                rejected_claims += 1
             cvs.append(float(vr["base_cv_pct"]))
             base_all.append(float(vr["base_median_ms"]))
             raw_opt_all.append(float(vr["best_median_ms"]))
@@ -482,7 +516,10 @@ def verify_run(args: argparse.Namespace) -> None:
         "verified_queries": len(done_rows),
         "claimed_improved": claimed_wins,
         "noise_verified_improved": verified_wins,
-        "rejected_as_noise": max(0, claimed_wins - verified_wins),
+        "rejected_as_noise": rejected_claims,
+        "source_sha256": source_hash,
+        "unverified_candidates": sum(info["best_action"] is not None and qid not in done_rows
+                                     for qid, info in q_summary.items()),
         "verified_base_total_ms": round(b_tot, 2),
         "raw_verified_opt_total_ms": round(raw_o_tot, 2),
         "raw_verified_reduction_pct": raw_red_pct,
@@ -494,7 +531,9 @@ def verify_run(args: argparse.Namespace) -> None:
         "pg_noise_p90_cv_pct": round(quantile_linear(cvs, 0.90), 2) if cvs else None,
         "wilcoxon_signed_rank_uncensored": wilcox,
     }
-    out_summary.write_text(json.dumps(summary_obj, indent=2), encoding="utf-8")
+    tmp = out_summary.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(summary_obj, indent=2), encoding="utf-8")
+    tmp.replace(out_summary)
     print(f"\n=== Summary -> {out_summary} ===")
     print(json.dumps(summary_obj, indent=2))
 

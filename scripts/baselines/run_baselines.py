@@ -36,6 +36,7 @@ from postgres_mcp.advisory import cleanup_orphan_eval_indexes
 from postgres_mcp.advisory import evaluate_real_indexes
 from postgres_mcp.advisory import evaluate_sql_rewrite
 from postgres_mcp.advisory import explain_with_hints
+from postgres_mcp.advisory.ground_truth import valid_ground_truth
 from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
 from postgres_mcp.sql import DbConnPool
 from postgres_mcp.sql import SqlDriver
@@ -131,7 +132,7 @@ def run_pg_baseline(benchmark: str, db: str, password: str, mode: str, timeout_s
     commit = git_commit()
     run_id = out_path.parent.name
     queries = load_queries(benchmark, subset)
-    if resume and len(done) >= len(queries):
+    if resume and queries and all(qid in done for qid, _ in queries):
         print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
         return
     print(f"=== {run_id} ({len(queries)}q, timeout={timeout_s}s) ===")
@@ -166,7 +167,7 @@ def run_bao_oracle(benchmark: str, db: str, password: str, timeout_s: int, out_p
     commit = git_commit()
     run_id = out_path.parent.name
     queries = load_queries(benchmark, subset)
-    if resume and len(done) >= len(queries):
+    if resume and queries and all(qid in done for qid, _ in queries):
         print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
         return
     arm_path = out_path.parent / "arm_latencies.jsonl"
@@ -269,7 +270,10 @@ def run_llmsteer(
     run_id = out_path.parent.name
     if resume and out_path.exists():
         done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
-        if len(done) >= len(queries):
+        if queries and done == {qid for qid, _ in queries} and (out_path.parent / "summary.json").exists():
+            summary = json.loads((out_path.parent / "summary.json").read_text(encoding="utf-8"))
+            if summary.get("cv_protocol") != "leakage_free_nested_arm_selection_kfold" or summary.get("embed_model") != embed_model:
+                raise ValueError(f"{run_id}: existing LLMSteer protocol or embedding model differs")
             print(f"=== {run_id} already complete ({len(done)}/{len(queries)}q), skipping ===")
             return
 
@@ -288,6 +292,8 @@ def run_llmsteer(
 
     query_ids = sorted(by_q.keys())
     sql_map = dict(queries)
+    if set(query_ids) != set(sql_map) or any(0 not in arms for arms in by_q.values()):
+        raise ValueError(f"{arm_path}: expected a default arm for every workload query")
     sqls = [sql_map[qid] for qid in query_ids]
 
     complete_arm_ids = [
@@ -439,8 +445,6 @@ async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int,
         with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
             for qid, sql in queries:
                 prev = done_by_q.get(qid, {})
-                if fixed_k in prev:
-                    continue
                 if 0 in prev:
                     r0 = prev[0]
                     base_ms = float(r0["execution_latency_ms"])
@@ -471,8 +475,6 @@ async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int,
                     ]
                 )
                 for r in range(1, fixed_k + 1):
-                    if r in prev:
-                        continue
                     parts: list[str] = []
                     if len(aliases) >= 2:
                         perm = list(aliases)
@@ -485,6 +487,11 @@ async def run_random_hints(benchmark: str, db: str, password: str, fixed_k: int,
                         stype = rng.choice(["SeqScan", "IndexScan", "BitmapScan", "NoSeqScan"])
                         parts.append(f"{stype}({rng.choice(aliases)})")
                     hint_str = f"/*+ {' '.join(parts)} */"
+                    # Replay the original seeded draws, including fully completed queries.
+                    if r in prev:
+                        if prev[r].get("proposed_action") != hint_str:
+                            raise ValueError(f"{qid} round {r}: random hints differ. Check the original seed and workload.")
+                        continue
                     cap_ms = int(min(timeout_s * 1000, max(15_000, best_ms * 2.5))) if not base_to else timeout_s * 1000
                     try:
                         await explain_with_hints(pool, sql, hint_str, analyze=True, timeout_ms=cap_ms)
@@ -599,7 +606,11 @@ def _rule_rewrite_candidates(sql: str) -> list[tuple[str, str]]:
 
 async def run_rule_rewriter(benchmark: str, db: str, password: str, timeout_s: int, out_path: Path, subset: list[str] | None, resume: bool) -> None:
     gt_path = GT_DIR / f"{benchmark}.json"
-    gt = json.loads(gt_path.read_text(encoding="utf-8")) if gt_path.exists() else {}
+    gt = json.loads(gt_path.read_text(encoding="utf-8"))
+    queries = load_queries(benchmark, subset)
+    for qid, sql in queries:
+        if not valid_ground_truth(gt.get(qid), sql):
+            raise ValueError(f"{gt_path}: missing or invalid ground truth for {qid}")
     done = set()
     if resume and out_path.exists():
         done = {json.loads(l)["query_id"] for l in out_path.read_text(encoding="utf-8").splitlines() if l.strip()}
@@ -607,7 +618,6 @@ async def run_rule_rewriter(benchmark: str, db: str, password: str, timeout_s: i
     await pool.pool_connect()
     commit = git_commit()
     run_id = out_path.parent.name
-    queries = load_queries(benchmark, subset)
     print(f"=== {run_id} ({len(queries)}q, Deterministic Rule-Based Rewriter) ===")
     try:
         with out_path.open("a" if resume else "w", encoding="utf-8") as fh:
@@ -681,7 +691,7 @@ def main() -> None:
     elif args.baseline == "llmsteer":
         run_llmsteer(args.benchmark, out_path, args.bao_arm_jsonl, args.embed_model, args.folds, args.seed, args.resume)
     elif args.baseline == "random_hints":
-        asyncio.run(run_random_hints(args.benchmark, db, password, args.fixed_rounds, args.timeout_s, args.skip_fast_ms, out_path, args.queries, args.resume))
+        asyncio.run(run_random_hints(args.benchmark, db, password, args.fixed_rounds, args.timeout_s, args.skip_fast_ms, out_path, args.queries, args.resume, seed=args.seed))
     elif args.baseline == "dta":
         asyncio.run(run_dta(args.benchmark, db, eval_map[args.benchmark], password, args.timeout_s, out_path, args.queries, args.resume))
     elif args.baseline == "rule_rewriter":

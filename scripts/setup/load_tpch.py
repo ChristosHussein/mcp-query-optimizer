@@ -9,8 +9,9 @@ from pathlib import Path
 
 import duckdb
 import psycopg
+from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_SQL = ROOT / "benchmarks" / "tpch" / "schema.sql"
 PKEYS_SQL = ROOT / "benchmarks" / "tpch" / "pkeys.sql"
 QUERIES_DIR = ROOT / "benchmarks" / "tpch" / "queries"
@@ -83,6 +84,7 @@ def generate_csvs(sf: int, out_dir: Path) -> None:
 
 
 def main() -> None:
+    load_dotenv(ROOT / '.env')
     parser = argparse.ArgumentParser()
     parser.add_argument("--sf", type=int, default=10, help="TPC-H scale factor (default: 10)")
     args = parser.parse_args()

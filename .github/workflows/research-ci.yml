@@ -31,10 +31,13 @@ jobs:
         run: uv sync --frozen --python 3.12
 
       - name: Run MCP advisory unit & AST security checks
-        run: uv run python tests/test_mcp_advisory.py --unit-only
+        run: |
+          uv run --frozen python tests/test_mcp_advisory.py --unit-only
+          uv run --frozen python tests/test_experiment_workflow.py
+          uv run --frozen python scripts/verify_noise.py --self-test
 
       - name: Verify frozen evidence SHA-256 hashes & cross-surface report bindings
-        run: uv run python scripts/verify_ci_gate.py --record ci_provenance_record.json
+        run: uv run --frozen python scripts/verify_ci_gate.py --record ci_provenance_record.json
 
       - name: Upload non-sensitive provenance record
         if: always()

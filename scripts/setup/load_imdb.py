@@ -8,8 +8,9 @@ import time
 from pathlib import Path
 
 import psycopg
+from dotenv import load_dotenv
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_SQL = ROOT / "benchmarks" / "job" / "schema.sql"
 FKINDEXES_SQL = ROOT / "benchmarks" / "job" / "fkindexes.sql"
 QUERIES_DIR = ROOT / "benchmarks" / "job" / "queries"
@@ -49,6 +50,7 @@ def get_dsn(dbname: str = "imdb") -> str:
 
 
 def main() -> None:
+    load_dotenv(ROOT / '.env')
     for table in TABLES:
         csv_path = LOCAL_CSV_DIR / f"{table}.csv"
         if not csv_path.exists():

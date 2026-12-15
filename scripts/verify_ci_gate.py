@@ -1,12 +1,4 @@
-"""Fail-closed scientific & numerical integrity gate for local audits and GitHub Actions CI.
-
-Verifies:
-  1. Cryptographic SHA-256 hashes and record counts of both measurement contracts and all 23 frozen runs.
-  2. Claim-bound per-cell reconstruction across THESIS_LOG.md, thesis/v1_experiment_report.md,
-     thesis/v2_experiment_report.md (including K=1..20 Pareto checkpoints), thesis/thesis_progress_and_retrospective_report.md,
-     and for advisor/v2/v2_results_tables.pdf.
-  3. Automatic discovery of thesis/*.md empirical reports (fails closed on unregistered report files).
-"""
+"""Verify frozen baseline snapshots, the historical ledger and available v1-v3 reports."""
 
 from __future__ import annotations
 
@@ -33,11 +25,12 @@ LEGACY_BASELINE_ALIASES = {
     "pg_default_job_v1": "pg_default_job",
     "pg_default_tpch_v1": "pg_default_tpch",
     "bao_oracle_all48_job_v1": "bao_oracle_job",
-    "llmsteer_job_v1": "llmsteer_job",
 }
 
 
 def resolve_run_jsonl(run_id: str) -> Path:
+    if run_id.endswith("_v1") and run_id not in LEGACY_BASELINE_ALIASES:
+        return ARCHIVE_RESULTS / "v1" / run_id / "queries.jsonl"
     rid = LEGACY_BASELINE_ALIASES.get(run_id, run_id)
     for base, tier in (
         (RESULTS, "baselines"),
@@ -59,7 +52,7 @@ FROZEN_HASHES: dict[str, tuple[str, int | None]] = {
     "results/baselines/pg_default_tpch/queries.jsonl": ("5D3A7327730BCA49F353FEE1BF7587D39DE8644B1F6C8F625FD50511376A2EB2", 22),
     "results/baselines/bao_oracle_job/queries.jsonl": ("DC32C9E73AA7D3830D0F67C261235B3EEFDA14A7E10A31996B5CB3E8AAEE7AA5", 113),
     "results/baselines/bao_oracle_job/arm_latencies.jsonl": ("49CE004A2E4DC745191ECAF88351F76B77375B55A5211D6858155E57EE4D394B", 5537),
-    "results/baselines/llmsteer_job/queries.jsonl": ("F0BE6D451AFEC63C7739D4FCEE75D18DEF520E85A8AF15BC6F1246832FBA0760", 113),
+    "archive/results/v1/llmsteer_job_v1/queries.jsonl": ("F0BE6D451AFEC63C7739D4FCEE75D18DEF520E85A8AF15BC6F1246832FBA0760", 113),
     "archive/results/v1/mcp_single_shot_tpch_v1/queries.jsonl": ("905FCE852C245A21023474F305510AE4EAB5181805DC9123EFDA771B0FB17D9A", None),
     "archive/results/v1/mcp_iter_cheap_tpch_v1/queries.jsonl": ("566B6EE3032772AA57D63380B6D4D32A2F2AF870788B95ACD18C944B3DCAB316", None),
     "archive/results/v1/mcp_iter_hybrid_tpch_v1/queries.jsonl": ("2EF50F45871B308848BA700F732E366C5AE81220902E762865D49D603B1E5F0A", None),
@@ -83,6 +76,13 @@ FROZEN_HASHES: dict[str, tuple[str, int | None]] = {
     "archive/results/v3/v3_lightning_job_full_k6/queries.jsonl": ("68E292039480152FF8465C863CFF29632DB4224FF1A54AF3D9CFF5EB99912C6A", 791),
     "archive/results/v3/v3_lightning_stats_ceb_top12_k6/queries.jsonl": ("4504B16BEB01B80F9145D96FF900D200855887141D0885FDC0457FBE0E1721F0", 84),
 }
+
+# Keep historical hashes separate from the corrected, fold-specific classifier.
+_snapshot = json.loads((REPO / "contracts/baseline_snapshot_v4.json").read_text(encoding="utf-8"))
+for _path, (_digest, _count) in _snapshot["files"].items():
+    if _path in FROZEN_HASHES:
+        raise ValueError(f"Duplicate frozen evidence path: {_path}")
+    FROZEN_HASHES[_path] = (_digest, _count)
 
 REGISTERED_THESIS_MDS = {
     "v1_experiment_report.md",
@@ -258,11 +258,17 @@ def verify_thesis_log(path: Path) -> list[str]:
     rows = parse_md_table_rows(path.read_text(encoding="utf-8"))
     ledger = {r[0]: r for r in rows if len(r) >= 10 and (r[0].startswith("pg_") or r[0].startswith("bao_") or r[0].startswith("llmsteer") or r[0].startswith("mcp_") or r[0].startswith("v2_") or r[0].startswith("v3_") or r[0].startswith("dta_"))}
     checked = 0
-    for rid in sorted(p.parent.name for tier in ("baselines", "v1", "v2", "v3") for p in (RESULTS / tier).glob("*/queries.jsonl")):
+    # Section 6 covers the historical runs, including three renamed shared inputs.
+    required = set(LEGACY_BASELINE_ALIASES)
+    required.update(Path(p).parent.name for p in FROZEN_HASHES
+                    if p.startswith("archive/results/") and p.endswith("/queries.jsonl"))
+    for rid in sorted(required):
         if rid not in ledger:
             errors.append(f"MISSING THESIS_LOG ROW: {rid}")
             continue
         r = ledger[rid]
+        if r[9] != resolve_run_jsonl(rid).relative_to(REPO).as_posix():
+            errors.append(f"WRONG THESIS_LOG PATH: {rid} -> {r[9]}")
         if rid.startswith("v2_") or rid.startswith("v3_") or rid.startswith("dta_"):
             k = 20 if "job_top12" in rid else (1 if rid.startswith("dta_") else 6)
             to_ms = 60000.0 if "stats_ceb" in rid else 180000.0
@@ -524,7 +530,7 @@ def main() -> None:
         errors.extend(verify_v3_report(args.thesis_dir / "v3_experiment_report.md"))
         errors.extend(verify_progress_report(args.progress_report))
     else:
-        print(f"[thesis] Local-only directory '{args.thesis_dir.name}/' not present in CI checkout — verified frozen hashes + THESIS_LOG.md.")
+        print(f"[thesis] Local-only directory '{args.thesis_dir.name}/' absent — local report checks skipped.")
     adv_pdf = REPO / "for advisor" / "archive" / "v2" / "v2_results_tables.pdf"
     if adv_pdf.exists():
         errors.extend(verify_pdf(adv_pdf))
@@ -540,7 +546,10 @@ def main() -> None:
                     "git_commit": git_head(),
                     "python_version": platform.python_version(),
                     "platform": platform.platform(),
-                    "verified_artifacts": len(FROZEN_HASHES),
+                    "registered_artifacts": len(FROZEN_HASHES),
+                    "hash_checks_enabled": not args.skip_sha,
+                    "local_reports_present": args.thesis_dir.exists(),
+                    "legacy_pdf_present": adv_pdf.exists(),
                     "registered_reports": sorted(REGISTERED_THESIS_MDS),
                     "error_count": len(errors),
                     "status": "PASS" if not errors else "FAIL",
@@ -556,7 +565,7 @@ def main() -> None:
         for e in errors:
             print("  -", e)
         sys.exit(1)
-    print("\nINTEGRITY CHECK PASSED: 0 discrepancies across all 26 frozen runs, THESIS_LOG.md, v1/v2/v3/progress reports, and advisor PDF.")
+    print("\nINTEGRITY CHECK PASSED for the checks listed above. Live experiment results are outside this snapshot.")
 
 
 if __name__ == "__main__":

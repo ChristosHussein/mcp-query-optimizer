@@ -26,7 +26,7 @@ class ExplainPlanTool:
     def __init__(self, sql_driver: SqlDriver):
         self.sql_driver = sql_driver
 
-    async def replace_query_parameters_if_needed(self, sql_query: str) -> tuple[str, bool]:
+    async def replace_query_parameters_if_needed(self, sql_query: str, *, analyze: bool = False) -> tuple[str, bool]:
         """Replace bind variables with sample values in a query."""
         use_generic_plan = False
         has_bind_variables = self._has_bind_variables(sql_query)
@@ -39,8 +39,8 @@ class ExplainPlanTool:
                 self.sql_driver, min_version=16, feature_name="Generic plan with bind variables ($1, $2, etc.)"
             )
 
-            # If PostgreSQL < 16 or the query has LIKE expressions (which don't work with GENERIC_PLAN)
-            if not meets_pg_version_requirement or has_like:
+            # GENERIC_PLAN cannot execute placeholders under ANALYZE.
+            if analyze or not meets_pg_version_requirement or has_like:
                 # Replace bind variables with sample values
                 logger.debug("Replacing bind variables with sample values in query")
                 if meets_pg_version_requirement and has_like:
@@ -65,7 +65,7 @@ class ExplainPlanTool:
         Returns:
             ExplainPlanArtifact or ErrorResult
         """
-        modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(sql_query)
+        modified_sql_query, use_generic_plan = await self.replace_query_parameters_if_needed(sql_query, analyze=do_analyze)
         return await self._run_explain_query(modified_sql_query, analyze=do_analyze, generic_plan=use_generic_plan)
 
     async def explain_analyze(self, sql_query: str) -> ExplainPlanArtifact | ErrorResult:

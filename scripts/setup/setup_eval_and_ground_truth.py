@@ -3,36 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import sys
 import time
 from pathlib import Path
 from typing import Any
 
-import pglast
 import psycopg
 from dotenv import load_dotenv
-from pglast.ast import SelectStmt
 
 from postgres_mcp.advisory import serialize_result_rows
+from postgres_mcp.advisory.ground_truth import has_ordered_limit, rows_digest, sql_digest, valid_ground_truth
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCHMARKS = ROOT / "benchmarks"
 GT_DIR = ROOT / "results" / "cache" / "ground_truth"
-
-
-def has_ordered_limit(sql: str) -> bool:
-    """Return True if the top-level SELECT has an explicit ORDER BY (meaning row order may be semantically required)."""
-    try:
-        stmts = pglast.parse_sql(sql)
-        if len(stmts) == 1 and isinstance(stmts[0].stmt, SelectStmt):
-            stmt: SelectStmt = stmts[0].stmt
-            return bool(stmt.sortClause and stmt.limitCount)
-    except Exception:
-        pass
-    return False
 
 
 def pg_url(db: str, password: str) -> str:
@@ -60,7 +45,7 @@ def ensure_stats_ceb_eval(password: str) -> None:
     for eval_db in ("tpch_eval", "stats_ceb_eval"):
         with psycopg.connect(pg_url(eval_db, password), autocommit=True) as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname LIKE 'tmp_adv_idx_%'")
+                cur.execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname ~ '^tmp_adv_idx_([0-9]+_[0-9]+|[0-9a-f]{10})$'")
                 orphans = [r[0] for r in cur.fetchall()]
                 for idx in orphans:
                     cur.execute(f"DROP INDEX IF EXISTS {idx}")
@@ -78,6 +63,7 @@ def fetch_ground_truth(benchmark: str, db: str, password: str, timeout_s: int, t
     existing: dict[str, Any] = json.loads(out_path.read_text(encoding="utf-8")) if out_path.exists() else {}
 
     queries = load_queries(benchmark)
+    pending = [(qid, sql) for qid, sql in queries if not valid_ground_truth(existing.get(qid), sql)]
     print(f"\n[GT] Computing ground truth for {benchmark} ({len(queries)} queries on {db}, timeout={timeout_s}s)...")
 
     # For TPC-H q17 & q20 (which time out on PK-only tpch), compute exact ground truth on tpch_eval with temp lineitem(l_partkey) index
@@ -86,15 +72,13 @@ def fetch_ground_truth(benchmark: str, db: str, password: str, timeout_s: int, t
     with psycopg.connect(pg_url(target_db, password), autocommit=True) as conn:
         with conn.cursor() as cur:
             try:
-                if benchmark == "tpch" and tpch_fast_index and any(q not in existing for q in ("q17", "q20")):
+                if benchmark == "tpch" and tpch_fast_index and any(q in ("q17", "q20") for q, _ in pending):
                     print("  [TPC-H] Building temporary lineitem(l_partkey) on tpch_eval to fetch exact q17/q20 ground truth...")
                     cur.execute("CREATE INDEX IF NOT EXISTS tmp_gt_l_partkey ON lineitem (l_partkey)")
                     cur.execute("ANALYZE lineitem")
                     temp_idx_created = True
 
-                for qid, sql in queries:
-                    if qid in existing and not existing[qid].get("timed_out"):
-                        continue
+                for qid, sql in pending:
                     t0 = time.perf_counter()
                     try:
                         with conn.transaction():
@@ -105,8 +89,9 @@ def fetch_ground_truth(benchmark: str, db: str, password: str, timeout_s: int, t
                             if len(rows) > 100_000:
                                 raise RuntimeError("Exceeded 100k row ground-truth limit")
                         srows = serialize_result_rows(rows)
-                        digest = hashlib.sha256(json.dumps(srows, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+                        digest = rows_digest(srows)
                         existing[qid] = {
+                            "sql_sha256": sql_digest(sql),
                             "row_count": len(srows),
                             "check_order": has_ordered_limit(sql),
                             "timed_out": False,
@@ -126,14 +111,19 @@ def fetch_ground_truth(benchmark: str, db: str, password: str, timeout_s: int, t
                             "rows": None,
                         }
                         print(f"  [{'TO' if is_to else 'ERR'}] {qid:6s} | {elapsed:6.2f}s | {str(exc)[:100]}")
-                    out_path.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+                    temp = out_path.with_suffix(".json.tmp")
+                    temp.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+                    temp.replace(out_path)
             finally:
                 if temp_idx_created:
                     cur.execute("DROP INDEX IF EXISTS tmp_gt_l_partkey")
                     print("  [TPC-H] Dropped temporary tmp_gt_l_partkey index on tpch_eval.")
 
-    ok_cnt = sum(1 for v in existing.values() if not v.get("timed_out") and v.get("rows") is not None)
+    missing = [qid for qid, sql in queries if not valid_ground_truth(existing.get(qid), sql)]
+    ok_cnt = len(queries) - len(missing)
     print(f"[GT DONE] {benchmark}: {ok_cnt}/{len(queries)} exact ground truths cached -> {out_path}")
+    if missing:
+        raise RuntimeError(f"{benchmark} incomplete reference results: {', '.join(missing)}. Repeat setup to retry.")
 
 
 def main() -> None:
