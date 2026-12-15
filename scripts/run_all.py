@@ -40,8 +40,7 @@ BASELINES = [
 ]
 
 EXPERIMENTS = [
-    # TPC-H (22q) — fastest complete 4-phase matrix first!
-    ["scripts/run_experiment.py", "--benchmark", "tpch", "--phase", "A", "--model", "gemma4:12b", "--fixed-rounds", "20", "--timeout-s", "180", "--resume"],
+    # TPC-H (22q) — Phases B, C, D (PK-only schema; Phase A hints-only omitted on PK-only analytical scans)
     ["scripts/run_experiment.py", "--benchmark", "tpch", "--phase", "B", "--model", "gemma4:12b", "--fixed-rounds", "20", "--timeout-s", "180", "--resume"],
     ["scripts/run_experiment.py", "--benchmark", "tpch", "--phase", "C", "--model", "gemma4:12b", "--fixed-rounds", "20", "--timeout-s", "180", "--resume"],
     ["scripts/run_experiment.py", "--benchmark", "tpch", "--phase", "D", "--model", "gemma4:12b", "--fixed-rounds", "20", "--timeout-s", "180", "--resume"],
@@ -61,6 +60,7 @@ def main() -> None:
         sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(description="Resumable Master Experiment Orchestrator")
     ap.add_argument("--only", choices=["all", "baselines", "experiments"], default="all")
+    ap.add_argument("--benchmarks", nargs="+", choices=["tpch", "job", "stats_ceb"], default=None, help="Optional benchmark filter")
     args = ap.parse_args()
 
     queue = []
@@ -68,6 +68,9 @@ def main() -> None:
         queue.extend(BASELINES)
     if args.only in ("all", "experiments"):
         queue.extend(EXPERIMENTS)
+    if args.benchmarks:
+        want = set(args.benchmarks)
+        queue = [cmd for cmd in queue if "--benchmark" not in cmd or cmd[cmd.index("--benchmark") + 1] in want]
 
     for i, cmd in enumerate(queue, 1):
         print(f"\n==================== [{i}/{len(queue)}] {' '.join(cmd)} ====================")

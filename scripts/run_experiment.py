@@ -91,6 +91,12 @@ Rules:
 }
 
 PHASE_NAMES = {"A": "hints", "B": "indexes", "C": "hints_indexes", "D": "rewrites"}
+PHASE_JSON_SCHEMAS: dict[str, str] = {
+    "A": '{"action_type": "hints", "hints": "/*+ ... */", "rationale": "1-2 sentence diagnosis"}',
+    "B": '{"action_type": "indexes", "indexes": [{"table": "tbl", "columns": ["col1"], "using": "btree"}], "rationale": "1-2 sentence diagnosis"}',
+    "C": '{"action_type": "hints_indexes", "indexes": [{"table": "tbl", "columns": ["col1"], "using": "btree"}], "hints": "/*+ ... */", "rationale": "1-2 sentence diagnosis"}',
+    "D": '{"action_type": "rewrite", "sql": "WITH ... SELECT ...", "rationale": "1-2 sentence explanation"}',
+}
 PHASE_TOOLS = {
     "A": {"get_table_stats", "explain_with_hints"},
     "B": {"get_table_stats", "explain_query"},
@@ -131,22 +137,63 @@ def structural_plan_hash(plan_text: str | None) -> str | None:
     return hashlib.md5("\n".join(lines).encode("utf-8")).hexdigest()[:12] if lines else None
 
 
+def _coerce_hints(val: Any) -> str | None:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        parts = [str(x).strip() for x in val if isinstance(x, str) and str(x).strip()]
+        if not parts:
+            return ""
+        joined = " ".join(parts)
+        return joined if joined.startswith("/*+") else f"/*+ {joined} */"
+    return None
+
+
+def _coerce_indexes(parsed: dict[str, Any]) -> list[dict[str, Any]] | None:
+    idxs = parsed.get("indexes")
+    if isinstance(idxs, dict):
+        idxs = [idxs]
+    elif idxs is None and isinstance(parsed.get("index"), dict):
+        idxs = [parsed["index"]]
+    elif idxs is None and isinstance(parsed.get("table"), str) and parsed.get("columns"):
+        idxs = [{k: v for k, v in parsed.items() if k in ("table", "columns", "using", "where")}]
+    if isinstance(idxs, list):
+        return [x for x in idxs if isinstance(x, dict) and x.get("table") and x.get("columns")]
+    return None
+
+
 def _normalize_proposal(parsed: Any, phase: str) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         return None
-    if phase == "A" and isinstance(parsed.get("hints"), str):
-        parsed.setdefault("action_type", "hints")
-        return parsed
-    if phase == "B" and isinstance(parsed.get("indexes"), list):
-        parsed.setdefault("action_type", "indexes")
-        return parsed
-    if phase == "C" and (isinstance(parsed.get("indexes"), list) or isinstance(parsed.get("hints"), str)):
-        parsed.setdefault("action_type", "hints_indexes")
-        parsed.setdefault("indexes", [])
-        parsed.setdefault("hints", "")
-        return parsed
+    if phase == "A":
+        h = _coerce_hints(parsed.get("hints"))
+        if not h:
+            h = _coerce_hints(parsed.get("hint"))
+        if h:
+            parsed["hints"] = h
+            parsed.setdefault("action_type", "hints")
+            return parsed
+        return None
+    if phase == "B":
+        idxs = _coerce_indexes(parsed)
+        if idxs:
+            parsed["indexes"] = idxs
+            parsed.setdefault("action_type", "indexes")
+            return parsed
+        return None
+    if phase == "C":
+        idxs = _coerce_indexes(parsed) or []
+        h = _coerce_hints(parsed.get("hints"))
+        if h is None:
+            h = _coerce_hints(parsed.get("hint")) or ""
+        if idxs or h:
+            parsed["indexes"] = idxs
+            parsed["hints"] = h
+            parsed.setdefault("action_type", "hints_indexes")
+            return parsed
+        return None
     if phase == "D":
-        sql_val = parsed.get("sql") or parsed.get("rewritten_sql") or parsed.get("query")
+        sql_val = parsed.get("sql") or parsed.get("rewritten_sql") or parsed.get("query") or parsed.get("rewrite")
         if isinstance(sql_val, str) and sql_val.strip():
             parsed["sql"] = sql_val
             parsed.setdefault("action_type", "rewrite")
@@ -679,20 +726,29 @@ async def run_query(
                 msg = resp.choices[0].message
                 if not msg.tool_calls or not tools_allowed:
                     reasoning_txt = getattr(msg, "reasoning", None) or getattr(msg, "reasoning_content", None) or ""
-                    final_text = msg.content or reasoning_txt
-                    # 1-shot JSON format nudge if model replied in prose or hit max_tokens during thinking
+                    final_text = msg.content or ""
+                    # 1-shot grammar-constrained JSON serialization nudge whenever msg.content lacks a valid proposal
+                    # (reasoning_effort="none" prevents a 2nd thinking-token cutoff and runs in ~0.5-1.5s)
                     if extract_json_proposal(final_text, phase) is None:
-                        snippet = (msg.content or reasoning_txt[-1500:])[:2000]
+                        snippet = (msg.content or reasoning_txt[-4500:])[:4500]
                         if snippet:
                             messages.append({"role": "assistant", "content": snippet})
-                        messages.append({"role": "user", "content": "Stop thinking and output ONLY the single valid ```json ... ``` proposal object matching the schema."})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Output ONLY a single valid raw JSON object matching this exact schema "
+                                f"(no markdown fences, no commentary): {PHASE_JSON_SCHEMAS[phase]}"
+                            ),
+                        })
                         req2: dict[str, Any] = {
                             "model": args.model,
                             "messages": messages,
-                            "temperature": args.temperature,
+                            "temperature": 0.0,
                             "max_tokens": 2048,
-                            "presence_penalty": 0.3,
+                            "presence_penalty": 0.0,
                             "seed": args.seed,
+                            "reasoning_effort": "none",
+                            "response_format": {"type": "json_object"},
                         }
                         t1 = time.perf_counter()
                         resp2 = await call_llm_with_retry(client, req2)
@@ -701,7 +757,8 @@ async def run_query(
                         if resp2.usage:
                             cum_in += int(resp2.usage.prompt_tokens or 0)
                             cum_out += int(resp2.usage.completion_tokens or 0)
-                        final_text = resp2.choices[0].message.content or final_text
+                        c2 = resp2.choices[0].message.content or ""
+                        final_text = c2 if extract_json_proposal(c2, phase) is not None else (c2 or reasoning_txt)
                     break
 
                 messages.append({
