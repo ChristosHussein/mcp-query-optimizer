@@ -8,6 +8,8 @@ Methodology grounded in:
 
 Usage:
   uv run python -u scripts/verify_noise.py --input results/experiments/<run_id>/queries.jsonl --pairs 5 --resume
+  uv run python scripts/verify_noise.py --knees-only --input results/verified/<run_id>/verified_curves_k1_20.json
+  uv run python scripts/verify_noise.py --compare-gains --input results/experiments/<run_id>/queries.jsonl
   uv run python -u scripts/verify_noise.py --self-test
 """
 
@@ -577,26 +579,121 @@ def verify_run(args: argparse.Namespace) -> None:
     print(json.dumps(summary_obj, indent=2))
 
 
-def kneedle_knee(xs: list[float], ys: list[float]) -> int:
-    """Formal Kneedle knee (Satopaa et al., ICDCS 2011): max normalized perpendicular distance from chord."""
-    if len(xs) < 3 or len(xs) != len(ys):
-        return 1
-    x0, x1 = float(xs[0]), float(xs[-1])
-    y0, y1 = float(ys[0]), float(ys[-1])
-    dx, dy = x1 - x0, y1 - y0
-    if abs(dx) < 1e-12 or abs(dy) < 1e-12:
-        return 1
-    xn = [(float(x) - x0) / dx for x in xs]
-    yn = [(float(y) - y0) / dy for y in ys]
-    # Distance above diagonal (yn - xn) / sqrt(2); maximize signed gain above chord
-    best_idx = 0
-    best_dist = -1e18
-    for i, (xi, yi) in enumerate(zip(xn, yn)):
-        dist = yi - xi
-        if dist > best_dist + 1e-12:
-            best_dist = dist
-            best_idx = i
-    return best_idx + 1
+def kneedle_knee(xs: list[float], ys: list[float], *, rounds: list[int] | None = None) -> int | None:
+    """Return the original K at maximum positive distance above the normalized endpoint chord."""
+    if len(xs) != len(ys) or (rounds is not None and len(rounds) != len(xs)):
+        raise ValueError("Costs, reductions and round IDs must have equal lengths")
+    if not xs:
+        return None
+    if rounds is None:
+        start = 0 if xs[0] == 0 else 1
+        rounds = list(range(start, start + len(xs)))
+    if rounds[0] == 0 and max(ys) <= 0:
+        return 0  # No positive reduction relative to PostgreSQL.
+    dx, dy = xs[-1] - xs[0], ys[-1] - ys[0]
+    if len(xs) < 3 or dx <= 1e-12 or dy <= 1e-12:
+        return None
+    best_k, best_dist = None, 0.0
+    for k, x, y in zip(rounds[1:-1], xs[1:-1], ys[1:-1]):
+        distance = ((y - ys[0]) / dy - (x - xs[0]) / dx) / math.sqrt(2)
+        if distance > best_dist + 1e-12:
+            best_k, best_dist = k, distance
+    return best_k
+
+
+def _pareto_rounds(cost: list[float], gain: list[float]) -> list[int]:
+    """Minimize cost and maximize reduction. Keep the earliest K for identical points."""
+    frontier = []
+    for k in sorted(range(len(cost)), key=lambda i: (cost[i], -gain[i], i)):
+        if not frontier or gain[k] > gain[frontier[-1]] + 1e-12:
+            frontier.append(k)
+    return frontier
+
+
+def knee_analysis(curve: list[dict[str, Any]]) -> dict[str, Any]:
+    """Analyze verified workload reductions. K=0 is implicit and never shifts the stored K=1..N rows."""
+    ks = list(range(len(curve) + 1))
+    if not curve or [r["k"] for r in curve] != ks[1:]:
+        raise ValueError("Expected one verified point per round starting at K=1")
+    tokens = [0] + [r["cumulative_tokens"] for r in curve]
+    if any(b < a for a, b in zip(tokens, tokens[1:])):
+        raise ValueError("Cumulative token counts cannot decrease")
+    contract, baseline, pareto, targets, frontiers = {}, {}, {}, {}, {}
+    for label, field in (("raw", "raw_verified_opt_total_ms"), ("gated", "conservative_gated_opt_total_ms")):
+        # Derive percentages from totals to avoid rounding small differences to two decimal places.
+        base = curve[0]["verified_base_total_ms"]
+        if base <= 0 or any(r["verified_base_total_ms"] != base for r in curve):
+            raise ValueError("A fixed positive verified baseline is required")
+        gain = [0.0] + [100.0 * (base - r[field]) / base for r in curve]
+        peak = max(gain)
+        targets[label] = {
+            f"k{pct}": next(k for k in ks if gain[k] >= peak * pct / 100 - 1e-12)
+            for pct in (90, 95)
+        }
+        for axis, cost in (("rounds", ks), ("tokens", tokens)):
+            name = f"{label}_{axis}_k_star"
+            contract[name] = kneedle_knee(cost[1:], gain[1:], rounds=ks[1:])
+            baseline[name] = kneedle_knee(cost, gain, rounds=ks)
+            frontier = _pareto_rounds(cost, gain)
+            frontiers[f"{label}_{axis}"] = frontier
+            pareto[name] = kneedle_knee([cost[k] for k in frontier], [gain[k] for k in frontier], rounds=frontier)
+    return {
+        "kneedle": contract,  # Retain the original K=1..N field for existing report readers.
+        "kneedle_from_k0": baseline,
+        "pareto_knee_from_k0": pareto,
+        "pareto_frontier_rounds": frontiers,
+        "target_rounds_from_k0": targets,
+        "knee_method": {
+            "criterion": "Maximum positive perpendicular distance above the normalized endpoint chord",
+            "kneedle": "All rounds from K=1 through the last round",
+            "kneedle_from_k0": "All rounds including PostgreSQL at zero cost and zero reduction",
+            "pareto_knee_from_k0": "Nondominated points only, ending at the earliest maximum reduction",
+            "targets": "Earliest K reaching 90% or 95% of peak verified reduction",
+            "values": "Original round IDs. Zero means no gain over PostgreSQL. Null means no interior knee.",
+        },
+    }
+
+
+def reduction_percentages(base: list[float], opt: list[float]) -> dict[str, float]:
+    """Same query population for both estimands. Keep unchanged queries and regressions."""
+    if not base or len(base) != len(opt) or any(b <= 0 or not math.isfinite(b) for b in base):
+        raise ValueError("Expected matched latency vectors with positive finite baselines")
+    if any(o < 0 or not math.isfinite(o) for o in opt):
+        raise ValueError("Invalid candidate latency")
+    return {
+        "total": 100 * (1 - math.fsum(opt) / math.fsum(base)),
+        "normalized": 100 * statistics.fmean((b - o) / b for b, o in zip(base, opt)),
+    }
+
+
+def gain_profile(gain_pct: list[float], tokens: list[int]) -> dict[str, Any]:
+    """Use absolute K values, including PostgreSQL at K=0, for either workload weighting."""
+    if len(tokens) != len(gain_pct) or len(tokens) < 2 or tokens[0] != 0 or gain_pct[0] != 0:
+        raise ValueError("Expected aligned gains and token counts starting at zero")
+    if any(a > b for a, b in zip(tokens, tokens[1:])):
+        raise ValueError("Cumulative token counts cannot decrease")
+    result: dict[str, Any] = {"gain_pct": gain_pct}
+    for start in (0, 1):
+        ks = list(range(start, len(tokens)))
+        gains = gain_pct[start:]
+        peak = max(gains)
+        remaining = peak - gains[0]
+        entry: dict[str, Any] = {}
+        for axis, costs in (("rounds", ks), ("tokens", tokens[start:])):
+            ids = _pareto_rounds(costs, gains)
+            entry[axis] = {
+                "pareto_k_star": kneedle_knee(
+                    [costs[i] for i in ids], [gains[i] for i in ids], rounds=[ks[i] for i in ids]
+                ),
+                "all_rounds_k_star": kneedle_knee(costs, gains, rounds=ks),
+            }
+        entry["targets"] = {
+            f"k{pct}": next(k for k in ks if gain_pct[k] >= gains[0] + remaining * pct / 100 - 1e-12)
+            if remaining > 1e-12 else None
+            for pct in (50, 90, 95)
+        }
+        result[f"from_k{start}"] = entry
+    return result
 
 
 def extract_milestone_plan(jsonl_path: Path) -> dict[str, Any]:
@@ -646,6 +743,7 @@ def extract_milestone_plan(jsonl_path: Path) -> dict[str, Any]:
         milestones: list[dict[str, Any]] = []
         seen_keys: dict[str, dict[str, Any]] = {}
         active_at_k: dict[int, str | None] = {}
+        search_ms_at_k: dict[int, float] = {}
         claimed_impr_at_k: dict[int, bool] = {}
         cum_tok_at_k: dict[int, int] = {}
         cur_key: str | None = None
@@ -673,6 +771,7 @@ def extract_milestone_plan(jsonl_path: Path) -> dict[str, Any]:
                         seen_keys[akey] = m
                         milestones.append(m)
             active_at_k[k] = cur_key
+            search_ms_at_k[k] = best_ms
             claimed_impr_at_k[k] = best_ms < base_ms * 0.95
             cum_tok_at_k[k] = last_tok
         queries_plan[qid] = {
@@ -680,6 +779,7 @@ def extract_milestone_plan(jsonl_path: Path) -> dict[str, Any]:
             "base_to": bool(r0.get("timed_out")),
             "milestones": milestones,
             "active_at_k": active_at_k,
+            "search_ms_at_k": search_ms_at_k,
             "claimed_improved_at_k": claimed_impr_at_k,
             "cum_tokens_at_k": cum_tok_at_k,
         }
@@ -702,7 +802,7 @@ def reconstruct_verified_curves(
     newly_measured_count: int = 0,
     reused_timeout_baseline_count: int = 0,
 ) -> dict[str, Any]:
-    """Step 5: Reconstruct denoised K=1..max_k curves and formal Kneedle K*."""
+    """Reconstruct verified K=1..max_k curves and calculate geometric knees."""
     qplan = plan["queries"]
     max_k = int(plan["max_k"])
     qids = sorted(qplan.keys())
@@ -713,12 +813,16 @@ def reconstruct_verified_curves(
     base_p50 = quantile_linear(list(base_vec.values()), 0.50)
     base_p90 = quantile_linear(list(base_vec.values()), 0.90)
 
+    search_base = [qplan[q]["base_ms"] for q in qids]
+    verified_base = [base_vec[q] for q in qids]
+    gains = {stage: {"total": [0.0], "normalized": [0.0]} for stage in ("original", "paired", "denoised")}
     curve: list[dict[str, Any]] = []
     for k in range(1, max_k + 1):
         raw_opt: list[float] = []
         gated_opt: list[float] = []
         paired_base: list[float] = []
         paired_opt: list[float] = []
+        paired_gated_opt: list[float] = []
         claimed_cnt = 0
         ver_cnt = 0
         cum_tok = 0
@@ -734,6 +838,7 @@ def reconstruct_verified_curves(
                 gated_opt.append(b_fixed)
                 paired_base.append(b_fixed)
                 paired_opt.append(b_fixed)
+                paired_gated_opt.append(b_fixed)
             else:
                 vr = verified_by_key.get((qid, akey))
                 if vr is None:
@@ -746,15 +851,28 @@ def reconstruct_verified_curves(
                 if vr["noise_significant"]:
                     ver_cnt += 1
                     gated_opt.append(o_med)
+                    paired_gated_opt.append(o_med)
                 else:
                     gated_opt.append(b_fixed)
+                    paired_gated_opt.append(b_pair)
 
+        # "raw_verified" below is a repeated median, distinct from the original search result.
+        # Keep a fixed workload baseline for summed total latency, but use each milestone's
+        # own same-session interleaved baseline for per-query normalized reductions and geo-mean.
+        search_opt = [qplan[q]["search_ms_at_k"][k] for q in qids]
+        orig_pct = reduction_percentages(search_base, search_opt)
+        gains["original"]["total"].append(orig_pct["total"])
+        gains["original"]["normalized"].append(orig_pct["normalized"])
+        gains["paired"]["total"].append(reduction_percentages(verified_base, raw_opt)["total"])
+        gains["paired"]["normalized"].append(reduction_percentages(paired_base, paired_opt)["normalized"])
+        gains["denoised"]["total"].append(reduction_percentages(verified_base, gated_opt)["total"])
+        gains["denoised"]["normalized"].append(reduction_percentages(paired_base, paired_gated_opt)["normalized"])
         raw_tot = sum(raw_opt)
         gated_tot = sum(gated_opt)
         raw_red = round(100.0 * (base_total_ms - raw_tot) / max(base_total_ms, 1e-6), 2)
         gated_red = round(100.0 * (base_total_ms - gated_tot) / max(base_total_ms, 1e-6), 2)
         raw_gm = round(math.exp(sum(math.log(max(b, 1e-6) / max(o, 1e-6)) for b, o in zip(paired_base, paired_opt)) / max(len(qids), 1)), 4)
-        gated_gm = round(math.exp(sum(math.log(max(base_vec[q], 1e-6) / max(o, 1e-6)) for q, o in zip(qids, gated_opt)) / max(len(qids), 1)), 4)
+        gated_gm = round(math.exp(sum(math.log(max(b, 1e-6) / max(o, 1e-6)) for b, o in zip(paired_base, paired_gated_opt)) / max(len(qids), 1)), 4)
         wilcox = wilcoxon_signed_rank(paired_base, paired_opt)
         raw_saved_s = (base_total_ms - raw_tot) / 1000.0
         gated_saved_s = (base_total_ms - gated_tot) / 1000.0
@@ -782,10 +900,7 @@ def reconstruct_verified_curves(
             "ktok_per_sec_saved_gated": round(ktok / gated_saved_s, 2) if gated_saved_s > 0 else None,
         })
 
-    ks = [float(c["k"]) for c in curve]
-    toks = [float(c["cumulative_tokens"]) for c in curve]
-    raw_reds = [float(c["raw_verified_reduction_pct"]) for c in curve]
-    gated_reds = [float(c["conservative_gated_reduction_pct"]) for c in curve]
+    tokens = [0] + [point["cumulative_tokens"] for point in curve]
     return {
         "run_id": plan["run_id"],
         "benchmark": plan["benchmark"],
@@ -802,11 +917,21 @@ def reconstruct_verified_curves(
             "newly_verified_milestones": newly_measured_count,
             "reused_timeout_baselines": reused_timeout_baseline_count,
         },
-        "kneedle": {
-            "raw_rounds_k_star": kneedle_knee(ks, raw_reds),
-            "raw_tokens_k_star": kneedle_knee(toks, raw_reds),
-            "gated_rounds_k_star": kneedle_knee(ks, gated_reds),
-            "gated_tokens_k_star": kneedle_knee(toks, gated_reds),
+        **knee_analysis(curve),
+        "gain_comparison": {
+            "cumulative_tokens": tokens,
+            "definitions": {
+                "total": "Percent reduction in summed latency",
+                "normalized": "Arithmetic mean of same-session paired per-query percent reductions",
+                "original": "Search timings against original baselines",
+                "paired": "Repeated medians before the noise gate",
+                "denoised": "Repeated medians with fallback to the fixed baseline",
+                "targets": "Absolute round reaching a share of the gain remaining from the chosen start",
+            },
+            **{
+                stage: {metric: gain_profile(values, tokens) for metric, values in series.items()}
+                for stage, series in gains.items()
+            },
         },
         "curve": curve,
     }
@@ -814,6 +939,7 @@ def reconstruct_verified_curves(
 
 def verify_curves(args: argparse.Namespace) -> None:
     """5-step milestone curve verifier: extract -> reuse paired_ab -> verify remaining -> save separately -> reconstruct K=1..20."""
+    offline = args.compare_gains
     jsonl_path = Path(args.input).resolve()
     if args.pairs < 1:
         raise ValueError("--pairs must be positive")
@@ -829,20 +955,27 @@ def verify_curves(args: argparse.Namespace) -> None:
         raise ValueError("Unknown verification queries or missing SQL files")
 
     out_dir = OUT_ROOT / run_id
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not offline:
+        out_dir.mkdir(parents=True, exist_ok=True)
     k20_jsonl = out_dir / "paired_ab.jsonl"
     extra_jsonl = out_dir / "milestones_paired_ab.jsonl"
     curves_json = out_dir / "verified_curves_k1_20.json"
 
     # Step 2: Load compatible existing K=20 paired_ab.jsonl measurements (strictly read-only!)
     k20_rows: dict[str, dict[str, Any]] = {}
+    if offline and not k20_jsonl.is_file():
+        raise ValueError(f"Missing paired measurements: {k20_jsonl}")
     if k20_jsonl.exists():
         for line in k20_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             r = json.loads(line)
             if (r.get("source_sha256"), r.get("requested_pairs"), r.get("timeout_ms")) == (source_hash, args.pairs, timeout_ms):
+                if offline and (r["query_id"] in k20_rows or r["query_id"] not in plan["queries"]):
+                    raise ValueError(f"Unexpected or duplicate baseline for {r['query_id']}")
                 k20_rows[r["query_id"]] = r
+            elif offline:
+                raise ValueError("Paired measurement input, pair count or timeout mismatch")
 
     verified_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     reused_k20_count = 0
@@ -854,7 +987,7 @@ def verify_curves(args: argparse.Namespace) -> None:
 
     # Step 4 (resume): Load any already-measured additional milestones from separate file
     extra_rows: dict[tuple[str, str], dict[str, Any]] = {}
-    if args.resume and extra_jsonl.exists():
+    if (args.resume or offline) and extra_jsonl.exists():
         for line in extra_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -862,7 +995,7 @@ def verify_curves(args: argparse.Namespace) -> None:
             if (r.get("source_sha256"), r.get("requested_pairs"), r.get("timeout_ms")) != (source_hash, args.pairs, timeout_ms):
                 raise ValueError("Milestone verification input or settings changed. Preserve the previous file separately.")
             mk = (r["query_id"], r["action_key"])
-            if mk in extra_rows:
+            if mk in extra_rows or (offline and mk in verified_by_key):
                 raise ValueError(f"Duplicate milestone verification for {mk}")
             extra_rows[mk] = r
             verified_by_key[mk] = r
@@ -874,6 +1007,23 @@ def verify_curves(args: argparse.Namespace) -> None:
             mk = (qid, m["action_key"])
             if mk not in verified_by_key:
                 pending_targets.append((qid, m))
+
+    if offline:
+        if pending_targets:
+            raise ValueError(f"Missing {len(pending_targets)} milestone measurements. No database work performed.")
+        expected = {(q, m["action_key"]) for q, info in plan["queries"].items() for m in info["milestones"]}
+        if set(verified_by_key) != expected:
+            raise ValueError("Unexpected milestone in saved measurements")
+        for row in [*k20_rows.values(), *extra_rows.values()]:
+            if row["run_id"] != run_id or row["pairs"] != args.pairs:
+                raise ValueError(f"Incompatible paired measurements for {row['query_id']}")
+            for side in ("base", "best"):
+                samples = row[f"{side}_runs_ms"]
+                if len(samples) != args.pairs or round(statistics.median(samples), 3) != row[f"{side}_median_ms"]:
+                    raise ValueError(f"Invalid {side} samples for {row['query_id']}")
+        report = reconstruct_verified_curves(plan, source_hash, k20_rows, verified_by_key)
+        print(json.dumps({key: report[key] for key in ("run_id", "source_sha256", "total_queries", "gain_comparison")}, indent=2))
+        return
 
     reusable_to = (
         {q: r for q, r in k20_rows.items() if r.get("baseline_timeouts") == args.pairs}
@@ -917,15 +1067,14 @@ def verify_curves(args: argparse.Namespace) -> None:
     tmp.write_text(json.dumps(curves_obj, indent=2), encoding="utf-8")
     tmp.replace(curves_json)
     k1 = curves_obj["curve"][0]
-    kstar_r = curves_obj["kneedle"]["gated_rounds_k_star"]
-    kstar_row = curves_obj["curve"][kstar_r - 1]
     k20 = curves_obj["curve"][-1]
     print(f"\n=== Verified K=1..{max_k} Curves -> {curves_json} ===")
     print(
-        f"  K=1: raw=-{k1['raw_verified_reduction_pct']}% gated=-{k1['conservative_gated_reduction_pct']}% (ver={k1['noise_verified_improved']}) | "
-        f"K*={kstar_r}: raw=-{kstar_row['raw_verified_reduction_pct']}% gated=-{kstar_row['conservative_gated_reduction_pct']}% | "
-        f"K={max_k}: raw=-{k20['raw_verified_reduction_pct']}% gated=-{k20['conservative_gated_reduction_pct']}% (ver={k20['noise_verified_improved']})"
+        f"  K=1 reduction: raw={k1['raw_verified_reduction_pct']}% gated={k1['conservative_gated_reduction_pct']}% | "
+        f"K={max_k} reduction: raw={k20['raw_verified_reduction_pct']}% gated={k20['conservative_gated_reduction_pct']}%"
     )
+    for field in ("pareto_knee_from_k0", "kneedle_from_k0", "kneedle", "target_rounds_from_k0"):
+        print(f"  {field}: {json.dumps(curves_obj[field])}")
 
 
 def _self_test() -> None:
@@ -945,9 +1094,35 @@ def _self_test() -> None:
     # Balanced symmetric noise must remain non-significant (unbiasedness check)
     w_null = wilcoxon_signed_rank([100.0] * 10, [95.0, 105.0, 96.0, 104.0, 97.0, 103.0, 98.0, 102.0, 99.0, 101.0])
     assert w_null["p_value"] > 0.5, w_null
-    # Kneedle knee check on sharp elbow at K=3
+    # Geometric knees, including a flat curve and a zero-cost reference.
     assert kneedle_knee([1, 2, 3, 4, 5, 6], [10, 40, 85, 88, 89, 90]) == 3
-    assert kneedle_knee([1, 2, 3, 4], [50, 50, 50, 50]) == 1
+    assert kneedle_knee([1, 2, 3, 4], [50, 50, 50, 50]) is None
+    assert kneedle_knee([0, 1, 2], [0, -1, 0]) == 0
+    assert kneedle_knee([0, 1, 2], [0, 10, 20]) is None
+    assert kneedle_knee([0, 1, 2], [0, 10, 1]) == 1
+    assert _pareto_rounds([0, 10, 10, 20, 30], [0, 1, 3, 3, 2]) == [0, 2]
+    demo = [
+        dict(k=k, cumulative_tokens=t, verified_base_total_ms=100,
+             raw_verified_opt_total_ms=100-raw, conservative_gated_opt_total_ms=100-gated)
+        for k, (t, raw, gated) in enumerate([(10, 45, 0), (12, 48, 0), (15, 50, 45),
+                                              (90, 51, 50), (100, 52, 48)], 1)
+    ]
+    report = knee_analysis(demo)
+    weighted = reduction_percentages([900, 100], [450, 100])
+    assert math.isclose(weighted["total"], 45.0) and weighted["normalized"] == 25.0
+    assert reduction_percentages([100, 100], [150, 100])["normalized"] == -25.0
+    profile = gain_profile([0, 60, 70, 95, 100], [0, 10, 20, 30, 40])
+    assert profile["from_k0"]["rounds"]["pareto_k_star"] == 1
+    assert profile["from_k1"]["tokens"]["pareto_k_star"] == 3
+    assert profile["from_k0"]["targets"]["k50"] == 1
+    assert profile["from_k1"]["targets"]["k50"] == 3
+    assert gain_profile([0, 50, 50], [0, 10, 20])["from_k1"]["targets"]["k90"] is None
+    assert report["kneedle"]["raw_rounds_k_star"] == 3
+    assert report["kneedle_from_k0"]["raw_rounds_k_star"] == 1
+    assert report["kneedle_from_k0"]["raw_tokens_k_star"] == 3
+    assert report["pareto_frontier_rounds"]["gated_rounds"] == [0, 3, 4]
+    assert report["pareto_knee_from_k0"]["gated_rounds_k_star"] == 3
+    assert report["target_rounds_from_k0"]["gated"] == {"k90": 3, "k95": 4}
     # Milestone extraction & K=1..3 curve reconstruction check
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "queries.jsonl"
@@ -971,6 +1146,23 @@ def _self_test() -> None:
         assert curves["curve"][0]["raw_verified_opt_total_ms"] == 540.0
         assert curves["curve"][1]["raw_verified_opt_total_ms"] == 540.0
         assert curves["curve"][2]["raw_verified_opt_total_ms"] == 220.0
+        assert curves["kneedle_from_k0"]["gated_rounds_k_star"] == 1
+        vmap["q1", "k1"]["noise_significant"] = False
+        changed = reconstruct_verified_curves(plan, "abc", k20_mock, vmap)
+        comparison = changed["gain_comparison"]
+        assert comparison["original"]["normalized"]["gain_pct"] == [0, 25, 25, 40]
+        assert comparison["paired"]["normalized"]["gain_pct"] == [0, 24, 24, 40]
+        assert comparison["denoised"]["normalized"]["gain_pct"] == [0, 0, 0, 40]
+        assert math.isclose(comparison["denoised"]["total"]["gain_pct"][-1], 100 * 800 / 1020)
+        assert changed["kneedle_from_k0"]["gated_rounds_k_star"] is None
+        assert changed["kneedle_from_k0"]["raw_rounds_k_star"] == 1
+        # Cross-session baseline drift (e.g. cold vs warm cache between K=20 and milestone session)
+        # must not invert per-query normalized gain or geo-mean speedup.
+        vmap["q1", "k1"] = {"base_median_ms": 2000.0, "best_median_ms": 1200.0, "noise_significant": True}
+        shifted = reconstruct_verified_curves(plan, "abc", k20_mock, vmap)
+        assert math.isclose(shifted["gain_comparison"]["denoised"]["normalized"]["gain_pct"][1], 20.0)
+        assert math.isclose(shifted["gain_comparison"]["paired"]["normalized"]["gain_pct"][1], 20.0)
+        assert shifted["curve"][0]["conservative_gated_geo_mean_speedup"] > 1.25
     print("[PASS] verify_noise.py statistical & curve self-tests passed!")
 
 
@@ -978,7 +1170,12 @@ def main() -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
     ap = argparse.ArgumentParser(description="Post-Hoc Interleaved Paired A/B Noise Verifier")
-    ap.add_argument("--input", help="Path to queries.jsonl to verify")
+    ap.add_argument("--input", help="Path to queries.jsonl or a verified curve JSON for --knees-only")
+    ap.add_argument("--knees-only", action="store_true", help="Print knee analysis from an existing curve JSON without DB work or writes")
+    ap.add_argument(
+        "--compare-gains", action="store_true",
+        help="Read queries.jsonl and saved pairs offline. Print total and normalized gains, knees and milestones without writes.",
+    )
     ap.add_argument("--pairs", type=int, default=5, help="Interleaved A/B pairs per query (default: 5)")
     ap.add_argument("--noise-sample", type=int, default=10, help="Unchanged queries >50ms to sample for baseline noise floor")
     ap.add_argument("--timeout-s", type=int, default=None)
@@ -994,7 +1191,19 @@ def main() -> None:
         return
     if not args.input:
         ap.error("--input is required unless --self-test is passed.")
-    if args.curves:
+    if args.compare_gains and (args.curves or args.knees_only):
+        ap.error("Use --compare-gains alone with the original queries.jsonl")
+    if args.knees_only:
+        if args.curves:
+            ap.error("--knees-only takes an existing verified curve file. Omit --curves.")
+        report = json.loads(Path(args.input).read_text(encoding="utf-8"))
+        if len(report["curve"]) != report["max_k"]:
+            ap.error("Incomplete verified curve")
+        analysis = {"run_id": report["run_id"], **knee_analysis(report["curve"])}
+        if "gain_comparison" in report:
+            analysis["gain_comparison"] = report["gain_comparison"]
+        print(json.dumps(analysis, indent=2))
+    elif args.curves or args.compare_gains:
         verify_curves(args)
     else:
         verify_run(args)
