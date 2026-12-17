@@ -1,0 +1,28 @@
+{
+  "run_id": "gemma4_12b_tpch_phaseD_rewrites_k20",
+  "benchmark": "tpch",
+  "kind": "phase_D",
+  "total_queries": 22,
+  "verified_queries": 22,
+  "claimed_improved": 16,
+  "noise_verified_improved": 8,
+  "rejected_as_noise": 8,
+  "source_sha256": "415afa807ff92fc2212d4e3dc479a8262a4fb44df5b0dbb5758c27e2bc44e03e",
+  "unverified_candidates": 0,
+  "verified_base_total_ms": 440049.61,
+  "raw_verified_opt_total_ms": 63764.3,
+  "raw_verified_reduction_pct": 85.51,
+  "raw_verified_geo_mean_speedup": 1.6745,
+  "conservative_gated_opt_total_ms": 57791.42,
+  "conservative_gated_reduction_pct": 86.87,
+  "conservative_gated_geo_mean_speedup": 1.8209,
+  "pg_noise_median_cv_pct": 1.38,
+  "pg_noise_p90_cv_pct": 22.34,
+  "wilcoxon_signed_rank_uncensored": {
+    "n_nonzero": 16,
+    "w_plus": 98.0,
+    "w_minus": 38.0,
+    "p_value": 0.12973,
+    "method": "exact"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "run_id": "gemma4_12b_job_phaseA_hints_k20",
+  "benchmark": "job",
+  "kind": "phase_A",
+  "total_queries": 113,
+  "verified_queries": 57,
+  "claimed_improved": 43,
+  "noise_verified_improved": 39,
+  "rejected_as_noise": 4,
+  "source_sha256": "f063a5111ecbd1a1179fbbb25f9a8ca798301045b792b4b2fee1189495d6d4be",
+  "unverified_candidates": 0,
+  "verified_base_total_ms": 71641.51,
+  "raw_verified_opt_total_ms": 38171.21,
+  "raw_verified_reduction_pct": 46.72,
+  "raw_verified_geo_mean_speedup": 1.4235,
+  "conservative_gated_opt_total_ms": 37512.14,
+  "conservative_gated_reduction_pct": 47.64,
+  "conservative_gated_geo_mean_speedup": 1.4305,
+  "pg_noise_median_cv_pct": 2.16,
+  "pg_noise_p90_cv_pct": 5.86,
+  "wilcoxon_signed_rank_uncensored": {
+    "n_nonzero": 47,
+    "w_plus": 1075.0,
+    "w_minus": 53.0,
+    "z": 5.4022,
+    "p_value": 0.0,
+    "method": "normal_approx"
+  }
+}

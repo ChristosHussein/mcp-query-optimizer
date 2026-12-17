@@ -1,0 +1,29 @@
+{
+  "run_id": "gemma4_12b_job_phaseD_rewrites_k20",
+  "benchmark": "job",
+  "kind": "phase_D",
+  "total_queries": 113,
+  "verified_queries": 82,
+  "claimed_improved": 72,
+  "noise_verified_improved": 63,
+  "rejected_as_noise": 10,
+  "source_sha256": "f86f50b04a6cb655fd7b7e79504e6b150d7d7aef57895495a120194927be51d6",
+  "unverified_candidates": 0,
+  "verified_base_total_ms": 71345.3,
+  "raw_verified_opt_total_ms": 28092.33,
+  "raw_verified_reduction_pct": 60.62,
+  "raw_verified_geo_mean_speedup": 1.7626,
+  "conservative_gated_opt_total_ms": 28154.22,
+  "conservative_gated_reduction_pct": 60.54,
+  "conservative_gated_geo_mean_speedup": 1.7584,
+  "pg_noise_median_cv_pct": 2.04,
+  "pg_noise_p90_cv_pct": 5.41,
+  "wilcoxon_signed_rank_uncensored": {
+    "n_nonzero": 76,
+    "w_plus": 2903.0,
+    "w_minus": 23.0,
+    "z": 7.4528,
+    "p_value": 0.0,
+    "method": "normal_approx"
+  }
+}

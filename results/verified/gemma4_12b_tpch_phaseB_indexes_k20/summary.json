@@ -1,0 +1,28 @@
+{
+  "run_id": "gemma4_12b_tpch_phaseB_indexes_k20",
+  "benchmark": "tpch",
+  "kind": "phase_B",
+  "total_queries": 22,
+  "verified_queries": 22,
+  "claimed_improved": 21,
+  "noise_verified_improved": 15,
+  "rejected_as_noise": 6,
+  "source_sha256": "90db97b7b39afd61289851baa41b7fdce0707e2bce626f5b313b5aadc034488e",
+  "unverified_candidates": 0,
+  "verified_base_total_ms": 499216.01,
+  "raw_verified_opt_total_ms": 121063.88,
+  "raw_verified_reduction_pct": 75.75,
+  "raw_verified_geo_mean_speedup": 5.2656,
+  "conservative_gated_opt_total_ms": 96770.85,
+  "conservative_gated_reduction_pct": 80.62,
+  "conservative_gated_geo_mean_speedup": 5.6404,
+  "pg_noise_median_cv_pct": 4.13,
+  "pg_noise_p90_cv_pct": 69.62,
+  "wilcoxon_signed_rank_uncensored": {
+    "n_nonzero": 21,
+    "w_plus": 169.0,
+    "w_minus": 62.0,
+    "p_value": 0.06465,
+    "method": "exact"
+  }
+}
